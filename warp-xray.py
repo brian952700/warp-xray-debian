@@ -36,7 +36,7 @@ BLOCK = 'warp-google-udp-managed'
 DOMAINS = ['google.com', 'googleapis.com', 'gstatic.com', 'googleusercontent.com',
            'googlevideo.com', 'youtube.com', 'youtu.be', 'ytimg.com',
            'ggpht.com', 'googleadservices.com', 'googlesyndication.com',
-           'doubleclick.net', 'google.co.jp', 'google.co.uk', 'google.com.hk']
+           'doubleclick.net', 'antigravity.google', 'google.co.jp', 'google.co.uk', 'google.com.hk']
 
 
 class TerminalUI:
