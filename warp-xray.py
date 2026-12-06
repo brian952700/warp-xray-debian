@@ -35,6 +35,7 @@ TAG = 'warp-google-managed'
 BLOCK = 'warp-google-udp-managed'
 DOMAINS = ['google.com', 'googleapis.com', 'gstatic.com', 'googleusercontent.com',
            'googlevideo.com', 'youtube.com', 'youtu.be', 'ytimg.com',
+           'gvt1.com', 'youtube-nocookie.com', 'recaptcha.net',
            'ggpht.com', 'googleadservices.com', 'googlesyndication.com',
            'doubleclick.net', 'antigravity.google', 'google.co.jp', 'google.co.uk', 'google.com.hk']
 
