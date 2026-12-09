@@ -263,18 +263,38 @@ def patch_config(source, domains, index, sniff=False, socks_style='legacy'):
     return cfg
 
 
+def is_v2ray(binary):
+    return Path(binary).name.lower() == 'v2ray'
+
+
 def check_service_config(binary, args, cwd, config):
-    if 'xray' not in binary.name.lower():
-        raise ValueError('服务主进程不是 Xray。面板请使用 export，不要直接覆盖生成的配置。')
+    v2ray = is_v2ray(binary)
+    if not v2ray and 'xray' not in binary.name.lower():
+        raise ValueError('服务主进程不是 Xray 或 V2Ray。面板请使用 export，不要直接覆盖生成的配置。')
     configs = []
+    if v2ray:
+        if args[1:2] != ['run'] or Path(config).suffix.lower() != '.json':
+            raise ValueError('V2Ray 自动配置要求 V2Fly v5 的 run 子命令和传统单文件 JSON。')
+        # Go flag parsing stops at the first positional argument. Check the
+        # complete argv before trusting any file option later in the command.
+        options = iter(args[2:])
+        for arg in options:
+            flag, separator, value = arg.partition('=')
+            if flag not in ('-c', '--c', '-config', '--config', '-format', '--format'):
+                raise ValueError('V2Ray 自动配置要求显式单文件参数，不支持目录或额外启动参数。')
+            value = value if separator else next(options, '')
+            if not value or value.startswith('-'):
+                raise ValueError('V2Ray 启动参数不完整。')
+            if flag in ('-format', '--format') and value not in ('json', 'auto'):
+                raise ValueError('V2Ray 自动配置仅支持传统 JSON（routing），请检查 -format。')
     for i, arg in enumerate(args[1:], 1):
         if 'confdir' in arg.lower():
             raise ValueError('检测到多文件配置目录，仅支持 export。')
-        if arg in ('-c', '-config', '--config'):
+        if arg in ('-c', '--c', '-config', '--config'):
             if i + 1 >= len(args):
                 raise ValueError('配置参数不完整。')
             configs.append(args[i + 1])
-        elif any(arg.startswith(k + '=') for k in ('-c', '-config', '--config')):
+        elif any(arg.startswith(k + '=') for k in ('-c', '--c', '-config', '--config')):
             configs.append(arg.split('=', 1)[1])
     resolved = [(cwd / p).resolve() for p in configs]
     if resolved != [Path(config).resolve()]:
@@ -303,8 +323,8 @@ def stopped_service_context(service, config):
                                           'EnvironmentFiles', 'PassEnvironment')) or
             props.get('RootDirectory') not in (None, '', '/') or
             any(key + '=' in props.get('Environment', '') for key in
-                ('XRAY_LOCATION_CONFDIR', 'v2ray.location.confdir'))):
-        raise ValueError('Xray 已停止且当前 systemd 单元无法确认配置路径，请检查服务定义。')
+                ('XRAY_LOCATION_CONFDIR', 'V2RAY_LOCATION_CONFDIR', 'v2ray.location.confdir'))):
+        raise ValueError('代理服务已停止且当前 systemd 单元无法确认配置路径，请检查服务定义。')
     bus = 'org.freedesktop.systemd1'
     command = ['busctl', '--system', '--json=short', '--timeout=5']
     unit = run([*command, 'call', bus, '/org/freedesktop/systemd1', bus + '.Manager',
@@ -314,13 +334,13 @@ def stopped_service_context(service, config):
                  capture=True, timeout=6)
     entries = json.loads(result.stdout)['data']
     if len(entries) != 1:
-        raise ValueError('Xray 已停止且服务没有唯一的 ExecStart，无法安全恢复。')
+        raise ValueError('代理服务已停止且服务没有唯一的 ExecStart，无法安全恢复。')
     executable, args, *_ = entries[0]
     binary = Path(executable)
     cwd = Path(props.get('WorkingDirectory') or '/')
     if (not binary.is_absolute() or not cwd.is_absolute() or not args or
             any('$' in arg for arg in args)):
-        raise ValueError('Xray 已停止且 ExecStart 依赖动态参数，无法安全恢复。')
+        raise ValueError('代理服务已停止且 ExecStart 依赖动态参数，无法安全恢复。')
     return check_service_config(binary.resolve(strict=True), args, cwd, config)
 
 
@@ -332,21 +352,22 @@ def service_context(service, config, *, allow_stopped=False):
     if not pid:
         if allow_stopped and state.get('ActiveState') in ('inactive', 'failed'):
             return stopped_service_context(service, config)
-        raise ValueError('Xray 服务没有可验证的运行进程，请检查 systemd 服务状态。')
+        raise ValueError('代理服务没有可验证的运行进程，请检查 systemd 服务状态。')
     args = Path(f'/proc/{pid}/cmdline').read_bytes().decode().strip('\0').split('\0')
     binary = Path(f'/proc/{pid}/exe').resolve()
     cwd = Path(f'/proc/{pid}/cwd').resolve()
     env = Path(f'/proc/{pid}/environ').read_bytes().split(b'\0')
-    if any(e.startswith((b'XRAY_LOCATION_CONFDIR=', b'v2ray.location.confdir=')) and e.split(b'=', 1)[1] for e in env):
+    if any(e.startswith((b'XRAY_LOCATION_CONFDIR=', b'V2RAY_LOCATION_CONFDIR=', b'v2ray.location.confdir=')) and e.split(b'=', 1)[1] for e in env):
         raise ValueError('检测到配置目录环境变量，仅支持 export。')
     return check_service_config(binary, args, cwd, config)
 
 
 def validate(binary, path):
     # Keep output on terminal; never publish full configs or private keys in reports.
-    ui.message('info', '正在校验 Xray 配置…')
-    run([binary, 'run', '-test', '-config', path], capture=True)
-    ui.message('ok', 'Xray 配置校验通过。')
+    ui.message('info', '正在校验代理配置…')
+    command = ['test', '-c'] if is_v2ray(binary) else ['run', '-test', '-config']
+    run([binary, *command, path], capture=True)
+    ui.message('ok', '代理配置校验通过。')
 
 
 def probe(family=None, *, timeout=18, url=None):
@@ -501,7 +522,7 @@ def prepare(args):
     original = read_config(path)
     cfg = parse_config(original)
     if getattr(args, 'expected_config', cfg) != cfg:
-        raise ValueError('Xray 配置在选择规则期间已变更，请重新运行 setup。')
+        raise ValueError('Xray / V2Ray 配置在选择规则期间已变更，请重新运行 setup。')
     if managed_present(cfg):
         raise ValueError('检测到已有/残留的 WARP 分流，跳过重复配置；请用 status 检查，或 uninstall 恢复原配置。')
     count = len(cfg.get('routing', {}).get('rules', []))
@@ -509,6 +530,8 @@ def prepare(args):
         show_rules(cfg['routing']['rules'])
         raise ValueError('请用 --rule-index N 指定插入位置；API、安全拦截规则应保留在前，兜底规则应在后。')
     binary = service_context(args.service, path)
+    if is_v2ray(binary) and ('router' in cfg or args.add_sniffing):
+        raise ValueError('V2Ray 自动配置仅支持传统 JSON，且应保留现有嗅探设置。')
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + str(time.time_ns())[-6:]
     plan = BASE / ('plan-' + stamp)
     plan.mkdir(mode=0o700)
@@ -521,6 +544,8 @@ def prepare(args):
     try:
         validate(binary, candidate)
     except subprocess.CalledProcessError:
+        if is_v2ray(binary):
+            raise
         ui.message('info', '当前内核未接受旧版 SOCKS 字段，尝试新版格式…')
         modified = patch_config(cfg, domains, index, args.add_sniffing, 'current')
         save(candidate, modified)
@@ -570,7 +595,7 @@ def replace_bytes(path, contents, expected_hash):
 
 
 def restart_xray(service):
-    ui.message('info', '正在重启 Xray，现有连接会短暂中断…')
+    ui.message('info', '正在重启代理服务，现有连接会短暂中断…')
     run(['systemctl', 'restart', service])
     deadline = time.monotonic() + 8
     previous_pid = None
@@ -604,11 +629,11 @@ def switch_config(m, before, after, reason):
             restart_xray(service)
             service_context(service, path)
         except (Exception, KeyboardInterrupt) as restart:
-            raise ValueError(f'{reason}（{failure}）。配置文件已回滚，但 Xray 未能启动：{restart}') from restart
+            raise ValueError(f'{reason}（{failure}）。配置文件已回滚，但 代理服务未能启动：{restart}') from restart
         if isinstance(failure, KeyboardInterrupt):
-            ui.message('warn', '已恢复操作前的配置，Xray 已重新启动。')
+            ui.message('warn', '已恢复操作前的配置，代理服务已重新启动。')
             raise
-        raise ValueError(f'{reason}（{failure}）。已恢复操作前的配置，Xray 已重新启动。') from failure
+        raise ValueError(f'{reason}（{failure}）。已恢复操作前的配置，代理服务已重新启动。') from failure
 
 
 def apply(args):
@@ -627,7 +652,7 @@ def apply(args):
         raise ValueError('WARP 实际请求失败，拒绝应用。')
     switch_config(m, original, candidate, '新配置启动失败')
     (plan / 'applied').write_text('applied\n')
-    ui.message('ok', '新配置已应用，Xray 服务已启动。')
+    ui.message('ok', '新配置已应用，代理服务已启动。')
     ui.message('info', '请从客户端测试 Google 和其他网站；旧透明代理可用 cleanup-legacy 清理。')
     ui.command('warp-xray restore --plan ' + str(plan))
 
@@ -643,7 +668,7 @@ def restore(args):
     binary = service_context(m['service'], m['config'], allow_stopped=True)
     validate_config_bytes(binary, plan, original)
     switch_config(m, active, original, '原配置未能启动')
-    ui.message('ok', 'Xray 原配置已恢复。WARP 保留，旧透明代理不会重新启用。')
+    ui.message('ok', '代理原配置已恢复。WARP 保留，旧透明代理不会重新启用。')
 
 
 def cleanup(args, restoring=False):
@@ -658,7 +683,7 @@ def cleanup(args, restoring=False):
     m = load(plan / 'manifest.json')
     expected = m['original_sha256'] if restoring else m['candidate_sha256']
     if (not restoring and not (plan / 'applied').exists()) or digest(m['config']) != expected:
-        raise ValueError('请先应用并验证 Xray 分流计划，再清理旧配置。')
+        raise ValueError('请先应用并验证 代理分流计划，再清理旧配置。')
     if not restoring and not probe()[0]:
         raise ValueError('WARP 不可用，暂不清理。')
     backup = plan / ('legacy-' + str(time.time_ns()))
@@ -885,7 +910,7 @@ def execute_uninstall(plan, m):
             shutil.copy2(path, archive / path.name)
     save(archive / 'uninstall.json', {'config': m['config'], 'service': m['service'],
                                     'plan': str(plan), 'stage': 'backed-up'})
-    ui.section('01 · 恢复 Xray 原配置')
+    ui.section('01 · 恢复 代理原配置')
     restore_for_uninstall(plan, m)
     # An offline WARP must not prevent removing legacy rules during uninstall.
     if Path('/usr/local/bin/warp-google').exists():
@@ -1102,7 +1127,7 @@ def status(args):
 
 def ask_config():
     while True:
-        config = ui.ask('Xray 配置文件绝对路径', default='/usr/local/etc/xray/config.json',
+        config = ui.ask('Xray / V2Ray 配置文件绝对路径', default='/usr/local/etc/xray/config.json',
                         hint='需要具体 JSON 文件，例如 config.json，不能只填写目录。')
         if not Path(config).is_absolute():
             ui.message('warn', '请填写以 / 开头的绝对路径。')
@@ -1126,14 +1151,14 @@ def ask_service():
 
 def setup(_):
     ui.section('WARP + Xray · 设置向导', 'Google 流量分流 · Debian 12 / 13+')
-    ui.text('修改前会备份并校验；应用配置时会短暂重启 Xray。', 'muted')
+    ui.text('修改前会备份并校验；应用配置时会短暂重启代理服务。', 'muted')
     ui.section('01 · 准备 WARP')
     if ui.confirm('安装 / 复用官方 WARP，并设置本地代理？', hint='选择 y 表示接受 Cloudflare 条款；现有注册会保留。'):
         mutate(install_warp, None)
     elif not probe()[0]:
         raise ValueError('WARP SOCKS5 未就绪，先运行 warp-xray install-warp。')
     ui.message('ok', 'WARP 本地代理可用。')
-    ui.section('02 · 选择 Xray 配置文件')
+    ui.section('02 · 选择 Xray / V2Ray 配置文件')
     ui.text('使用面板或多文件配置时，请运行 warp-xray export 导出片段。', 'muted')
     config, cfg = ask_config()
     service = ask_service()
@@ -1148,7 +1173,7 @@ def setup(_):
     rules = cfg.get('routing', {}).get('rules', [])
     ui.section('03 · 设置 Google 分流')
     index = ask_rule_index(rules)
-    sniff = ui.confirm('为缺少嗅探配置的入站补充域名嗅探？',
+    sniff = not is_v2ray(service_context(service, config)) and ui.confirm('为缺少嗅探配置的入站补充域名嗅探？',
                        hint='辅助识别 HTTP / TLS / QUIC 域名，仅用于路由；已有嗅探设置保留。')
     ui.section('04 · 备份与校验候选配置')
     plan = mutate(prepare, argparse.Namespace(config=config, service=service, rule_index=index,
@@ -1156,7 +1181,7 @@ def setup(_):
     ui.detail('配置文件', config)
     ui.detail('服务', service)
     ui.detail('新规则插入位置', index)
-    if not ui.confirm('现在应用候选配置并重启 Xray？', hint='会短暂中断现有连接；启动失败时尝试恢复原配置。'):
+    if not ui.confirm('现在应用候选配置并重启代理服务？', hint='会短暂中断现有连接；启动失败时尝试恢复原配置。'):
         ui.message('info', '已保留候选配置，尚未修改 Xray。')
         return
     mutate(apply, argparse.Namespace(plan=str(plan)))
@@ -1167,7 +1192,7 @@ def setup(_):
     if ui.confirm('启用健康检查与有限自动恢复？', hint='约每分钟检查；连续 3 次失败才恢复 WARP，恢复间隔至少 15 分钟。'):
         mutate(enable_health, None)
     ui.section('配置完成')
-    ui.message('ok', 'Xray 分流配置已应用。')
+    ui.message('ok', '代理分流配置已应用。')
     ui.message('info', '请用客户端测试 Google、其他网站与 IPv4 / IPv6。')
     ui.command('warp-xray status')
 
@@ -1182,7 +1207,7 @@ def menu(_):
         header = ui.section_text('WARP + Xray · 管理菜单', 'Google 流量分流 · Debian 12 / 13+')
         items = ui.formatted('1  安装 / 配置 Google 分流\n2  查看运行状态与出口\n'
                              '3  开启 / 更新健康检查\n4  暂停健康检查\n'
-                             '5  仅恢复 Xray 原配置（保留 WARP）\n'
+                             '5  仅恢复 代理原配置（保留 WARP）\n'
                              '6  完整卸载并恢复原配置\n0  退出')
         choice = ui.ask('请选择操作', default='0', prefix=header + '\n' + items + '\n')
         if choice == '0':
@@ -1202,8 +1227,8 @@ def menu(_):
                 plan, m = select_uninstall_plan(directory or None)
                 ui.detail('恢复目标', m['config'])
                 if digest(m['config']) == m['original_sha256']:
-                    ui.message('info', '文件内容已经是原配置；如需重新加载，请检查 Xray 服务。')
-                elif ui.confirm('恢复原配置并重启 Xray？', hint='仅恢复配置，WARP 与健康检查保留。'):
+                    ui.message('info', '文件内容已经是原配置；如需重新加载，请检查 代理服务。')
+                elif ui.confirm('恢复原配置并重启代理服务？', hint='仅恢复配置，WARP 与健康检查保留。'):
                     mutate(restore, argparse.Namespace(plan=str(plan)))
             elif choice == '6':
                 uninstall(argparse.Namespace(plan=None))
@@ -1248,7 +1273,7 @@ def main():
     for cmd in ('apply', 'restore', 'cleanup-legacy'):
         q = sub.add_parser(cmd)
         q.add_argument('--plan', required=True)
-    u = sub.add_parser('uninstall', help='先恢复原始 Xray 配置，再完整卸载 WARP 和工具；保留备份')
+    u = sub.add_parser('uninstall', help='先恢复原始 Xray / V2Ray 配置，再完整卸载 WARP 和工具；保留备份')
     u.add_argument('--plan', help='指定原始计划；默认寻找唯一匹配的已应用备份')
     args = p.parse_args()
     ui.no_color = args.no_color

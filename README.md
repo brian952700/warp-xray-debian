@@ -69,6 +69,8 @@ sudo env NO_COLOR=1 warp-xray
 
 使用面板或多文件配置时，请单独运行 `warp-xray export` 导出待合并片段。
 
+**V2Fly v5 + VMess** 同样可使用设置向导。请填写服务实际加载的传统单文件 JSON 路径（常见为 `/usr/local/etc/v2ray/config.json`），服务名填写 `v2ray.service` 或你的实际单元名。服务需使用 `v2ray run -c 配置文件` 启动。工具调用 `v2ray test` 校验配置，保留已有嗅探设置。域名分流要求连接携带域名，或由入站现有的嗅探设置识别域名。显式 `jsonv5` 格式及目录加载请使用手动配置。
+
 应用前备份并通过当前 Xray 校验；应用时重启 Xray，有短暂断连。失败则尝试恢复原配置。已被其他程序修改的配置会拒绝覆盖。保留原默认出站、非 Google 路由及现有嗅探配置。
 
 ## 管理命令

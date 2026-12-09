@@ -83,7 +83,7 @@ class ConfigTransactionTests(unittest.TestCase):
                     (plan / 'original.json').write_bytes(b'Damaged after validation')
                     raise RuntimeError('service failed')
             restart.side_effect = fail_once
-            with self.assertRaisesRegex(ValueError, 'Xray 已重新启动'):
+            with self.assertRaisesRegex(ValueError, '代理服务已重新启动'):
                 wx.apply(argparse.Namespace(plan=str(plan)))
         self.assertEqual(self.current.read_bytes(), self.original)
 
@@ -93,7 +93,7 @@ class ConfigTransactionTests(unittest.TestCase):
         self.current.write_bytes(candidate)
         (plan / 'candidate.json').write_bytes(b'Damaged')
         with patch.object(wx, 'restart_xray', side_effect=[RuntimeError('service failed'), None]):
-            with self.assertRaisesRegex(ValueError, 'Xray 已重新启动'):
+            with self.assertRaisesRegex(ValueError, '代理服务已重新启动'):
                 wx.restore(argparse.Namespace(plan=str(plan)))
         wx.service_context.assert_any_call('xray.service', str(self.current.resolve()), allow_stopped=True)
         self.assertEqual(self.current.read_bytes(), candidate)

@@ -145,10 +145,24 @@ class ConfigTests(unittest.TestCase):
         self.assertIn('Unable to connect to the daemon', output.getvalue())
         probe.assert_not_called()
 
+    def test_v2ray_checks_single_legacy_json_and_uses_test_subcommand(self):
+        binary = ROOT / 'v2ray'
+        config = ROOT / 'config.json'
+        args = [str(binary), 'run', '--c=config.json']
+        self.assertEqual(wx.check_service_config(binary, args, ROOT, config), str(binary))
+        for extra in (['-d', 'conf'], ['--d=conf'], ['-format', 'jsonv5'],
+                      ['--format=jsonv5'], ['-c', 'other.json'], ['--']):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                wx.check_service_config(binary, args + extra, ROOT, config)
+        with patch.object(wx, 'run') as run:
+            wx.validate(str(binary), config)
+        run.assert_called_once_with([str(binary), 'test', '-c', config], capture=True)
+
     def test_setup_decline_never_applies(self):
         with patch('builtins.input', side_effect=['n', str(ROOT / 'config.json'), '', '2', 'n', 'n']), \
                 patch.object(wx, 'probe', return_value=(True, {}, '')), \
                 patch.object(wx, 'load', return_value=self.cfg), \
+                patch.object(wx, 'service_context', return_value='xray'), \
                 patch.object(wx, 'prepare', return_value=Path('/var/lib/warp-xray/plan-test')), \
                 patch.object(wx, 'apply') as apply, patch.object(wx, 'install_warp') as install:
             wx.setup(None)
