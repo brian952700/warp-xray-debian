@@ -28,6 +28,8 @@ class HealthTests(unittest.TestCase):
         patches.enter_context(patch.object(wx, 'HEALTH_UNITS', [self.timer, self.unit]))
         patches.enter_context(patch.object(wx, 'WRAPPER', self.wrapper))
         patches.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        patches.enter_context(patch.object(wx, 'mutation_lock', contextlib.nullcontext))
+        patches.enter_context(patch.object(wx, 'recovery_enabled', return_value=True))
 
     def test_three_failures_required_and_success_resets_count(self):
         with patch.object(wx, 'probe', side_effect=[FAILURE, FAILURE, HEALTHY]) as probe:
@@ -56,7 +58,7 @@ class HealthTests(unittest.TestCase):
             wx.check_warp_health(self.state)
         recover.assert_called_once_with()
         run.assert_not_called()
-        self.assertEqual(wx.load(self.state), {'failures': 0, 'last_restart': 0})
+        self.assertEqual(wx.load(self.state), {'failures': 0, 'last_restart': 0, 'action': '重连'})
 
     def test_restart_uses_bounded_reconnect_and_verifies_recovery(self):
         wx.save(self.state, {'failures': 2, 'last_restart': 0})
@@ -66,19 +68,50 @@ class HealthTests(unittest.TestCase):
             wx.check_warp_health(self.state)
         self.assertEqual(recover.call_args_list, [call(), call(connect_seconds=12)])
         run.assert_called_once_with(['systemctl', 'restart', 'warp-svc.service'], timeout=20)
-        self.assertEqual(wx.load(self.state), {'failures': 0, 'last_restart': 1000})
+        self.assertEqual(wx.load(self.state), {'failures': 0, 'last_restart': 1000, 'action': '重启服务'})
 
     def test_timed_out_restart_is_rate_limited(self):
         wx.save(self.state, {'failures': 2, 'last_restart': 0})
         with patch.object(wx, 'probe', return_value=FAILURE), \
                 patch.object(wx, 'recover_warp', return_value=False), \
                 patch.object(wx, 'run', side_effect=subprocess.TimeoutExpired('systemctl', 20)) as run, \
-                patch.object(wx.time, 'time', side_effect=[1000, 1000, 1060]):
+                patch.object(wx.time, 'time', side_effect=[1000, 1000, 1060, 1060]):
             with self.assertRaises(subprocess.TimeoutExpired):
                 wx.check_warp_health(self.state)
             wx.check_warp_health(self.state)
         run.assert_called_once()
-        self.assertEqual(wx.load(self.state), {'failures': 3, 'last_restart': 1000})
+        self.assertEqual(wx.load(self.state), {'failures': 3, 'last_restart': 1000,
+                        'retry': 2, 'next_try': 1180, 'action': '重连'})
+
+    def test_restart_cooldown_allows_reconnect_and_backoff(self):
+        wx.save(self.state, {'failures': 2, 'last_restart': 1000})
+        with patch.object(wx, 'probe', return_value=FAILURE), \
+                patch.object(wx, 'recover_warp', side_effect=[False, False, False, True]) as connect, \
+                patch.object(wx, 'run') as run, patch.object(wx.time, 'time') as clock:
+            for offset, calls in [(60, 1), (119, 1), (120, 2), (239, 2),
+                                  (240, 3), (479, 3), (480, 4)]:
+                clock.return_value = 1000 + offset
+                wx.check_warp_health(self.state)
+                self.assertEqual(connect.call_count, calls)
+            run.assert_not_called()
+        self.assertEqual(wx.load(self.state), {'failures': 0, 'last_restart': 1000, 'action': '重连'})
+
+    def test_healthy_probe_has_no_admin_lock_or_disk_writes(self):
+        with patch.object(wx, 'probe', return_value=HEALTHY), \
+                patch.object(wx, 'mutation_lock') as lock, patch.object(wx, 'write_health_file') as write:
+            wx.check_warp_health(self.state)
+            lock.assert_not_called()
+            write.assert_not_called()
+
+    def test_recheck_before_connect_and_paused_timer(self):
+        for enabled in (False, True):
+            wx.save(self.state, {'failures': 2, 'last_restart': 0})
+            with patch.object(wx, 'probe', side_effect=[FAILURE, FAILURE, HEALTHY]), \
+                    patch.object(wx, 'recovery_enabled', return_value=enabled), \
+                    patch.object(wx, 'recover_warp') as recover:
+                wx.check_warp_health(self.state)
+                recover.assert_not_called()
+                self.assertEqual(wx.load(self.state)['failures'], 0 if enabled else 3)
 
     def test_corrupt_state_can_recover(self):
         self.state.write_text('{"failures":')

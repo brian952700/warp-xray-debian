@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
-"""WARP official client + Xray routing. Debian 12+. Standard library only."""
+"""WARP official client + Xray / V2Ray routing. Debian 12+. Standard library only."""
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import copy
 import datetime
@@ -38,6 +37,26 @@ DOMAINS = ['google.com', 'googleapis.com', 'gstatic.com', 'googleusercontent.com
            'gvt1.com', 'youtube-nocookie.com', 'recaptcha.net',
            'ggpht.com', 'googleadservices.com', 'googlesyndication.com',
            'doubleclick.net', 'antigravity.google', 'google.co.jp', 'google.co.uk', 'google.com.hk']
+
+
+# Exact lists shipped before plan manifests distinguished custom domains.
+HISTORICAL_DOMAINS = (
+    ['google.com', 'googleapis.com', 'gstatic.com', 'googleusercontent.com',
+     'googlevideo.com', 'youtube.com', 'youtu.be', 'ytimg.com', 'ggpht.com',
+     'googleadservices.com', 'googlesyndication.com', 'doubleclick.net',
+     'google.co.jp', 'google.co.uk', 'google.com.hk'],
+    ['google.com', 'googleapis.com', 'gstatic.com', 'googleusercontent.com',
+     'googlevideo.com', 'youtube.com', 'youtu.be', 'ytimg.com', 'ggpht.com',
+     'googleadservices.com', 'googlesyndication.com', 'doubleclick.net',
+     'antigravity.google', 'google.co.jp', 'google.co.uk', 'google.com.hk'],
+    ['google.com', 'googleapis.com', 'gstatic.com', 'googleusercontent.com',
+     'googlevideo.com', 'youtube.com', 'youtu.be', 'ytimg.com', 'gvt1.com',
+     'youtube-nocookie.com', 'recaptcha.net', 'ggpht.com', 'googleadservices.com',
+     'googlesyndication.com', 'doubleclick.net', 'antigravity.google',
+     'google.co.jp', 'google.co.uk', 'google.com.hk'],
+)
+RESTART_COOLDOWN = 900
+SERVICE_RE = r'[A-Za-z0-9_@.][A-Za-z0-9_.@-]*\.service'
 
 
 class TerminalUI:
@@ -95,8 +114,8 @@ class TerminalUI:
         self.text(f'[{self.labels[kind]}] {text}', kind)
 
     def detail(self, label, value):
-        self.text(label + '：', 'muted')
-        print('  ' + str(value), flush=True)
+        print(self.paint('  ' + label + '  ', 'muted') +
+              str(value).replace('\n', '\n    '), flush=True)
 
     def command(self, command):
         print('', flush=True)
@@ -125,12 +144,46 @@ class TerminalUI:
 ui = TerminalUI()
 
 
+def route_rules(cfg):
+    if not isinstance(cfg, dict):
+        raise ValueError('配置顶层必须是 JSON 对象。')
+    route = cfg.get('routing', {})
+    if not isinstance(route, dict) or not isinstance(route.get('settings', {}), dict):
+        raise ValueError('请检查 routing 和 settings 的 JSON 结构。')
+    if route.get('settings', {}).get('rules'):
+        raise ValueError('发现旧式 routing.settings.rules。请先核对优先级并迁移到 routing.rules，已停止自动修改。')
+    for key, items in [('routing.rules', route.get('rules', [])),
+                       ('inbounds', cfg.get('inbounds', [])), ('outbounds', cfg.get('outbounds', []))]:
+        if not isinstance(items, list) or not all(isinstance(x, dict) for x in items):
+            raise ValueError(f'{key} 必须是 JSON 对象数组。')
+    return route.get('rules', [])
+
+
+def catchall_networks(rule):
+    if set(rule) - {'type', 'network', 'outboundTag', 'balancerTag', 'ruleTag'}:
+        return set()
+    value = rule.get('network', '')
+    if isinstance(value, list):
+        value = ','.join(map(str, value))
+    return {v.strip().lower() for v in str(value).split(',')} & {'tcp', 'udp'}
+
+
+def safe_position(rules, index):
+    if not 0 <= index <= len(rules):
+        raise ValueError('rule-index 超出范围。')
+    for i, rule in enumerate(rules[:index]):
+        if catchall_networks(rule):
+            raise ValueError(f'第 {i} 条为无条件网络规则，会抢先匹配。请插入到它之前。')
+
+
 def show_rules(rules):
-    ui.text('现有路由（仅显示出站与匹配字段）', 'muted')
+    lines = ['现有路由   序号 · 目标 · 网络 · 条件']
     for i, rule in enumerate(rules):
         target = rule.get('outboundTag') or rule.get('balancerTag') or '(未标注)'
-        fields = ', '.join(k for k in rule if k not in ('type', 'outboundTag', 'balancerTag'))
-        ui.text(f'[{i}] → {target}  ·  {fields or "无匹配字段"}')
+        fields = ', '.join(k for k in rule if k not in ('type', 'network', 'outboundTag', 'balancerTag'))
+        label = '无条件匹配' if catchall_networks(rule) else fields or '请核对'
+        lines.append(f'[{i}]  {target}  ·  {rule.get("network", "全部")}  ·  {label}')
+    ui.text('\n'.join(lines))
 
 
 def ask_rule_index(rules):
@@ -138,17 +191,21 @@ def ask_rule_index(rules):
         ui.message('info', '没有现有路由，将添加到位置 0。')
         return 0
     show_rules(rules)
-    ui.text('API / 安全拦截规则留在前面，兜底规则留在 Google 分流之后。', 'muted')
+    first = next((i for i, r in enumerate(rules) if catchall_networks(r)), None)
+    ui.text('保留前面的 API 和拦截规则。Google 分流应放在兜底规则之前。', 'muted')
     while True:
-        answer = ui.ask(f'插入位置：0 ～ {len(rules)}',
-                        hint='N 表示放在原第 N 条之前；最大值表示末尾。')
+        answer = ui.ask(f'插入位置  0 ～ {len(rules)}', default=str(first) if first is not None else None,
+                        hint='输入 N 放在原第 N 条之前。最大值表示末尾。')
         try:
             index = int(answer)
-            if 0 <= index <= len(rules):
-                return index
         except ValueError:
-            pass
-        ui.message('warn', f'请输入 0 到 {len(rules)} 之间的整数。')
+            ui.message('warn', '请输入整数。')
+            continue
+        try:
+            safe_position(rules, index)
+            return index
+        except ValueError as exc:
+            ui.message('warn', str(exc))
 
 
 def run(argv, check=True, capture=False, timeout=90):
@@ -212,7 +269,10 @@ def parse_config(content):
                 raise ValueError('重复 JSON 字段：' + key)
             result[key] = value
         return result
-    return json.loads(content.decode('utf-8-sig'), object_pairs_hook=unique)
+    cfg = json.loads(content.decode('utf-8-sig'), object_pairs_hook=unique)
+    if not isinstance(cfg, dict):
+        raise ValueError('配置或清单顶层必须是 JSON 对象。')
+    return cfg
 
 
 def load(path):
@@ -220,6 +280,7 @@ def load(path):
 
 
 def managed_present(cfg):
+    route_rules(cfg)
     return (any(x.get('tag') in (TAG, BLOCK) for x in cfg.get('outbounds', [])) or
             any(x.get('outboundTag') in (TAG, BLOCK)
                 for x in cfg.get('routing', {}).get('rules', [])))
@@ -230,6 +291,7 @@ def save(path, obj):
 
 
 def patch_config(source, domains, index, sniff=False, socks_style='legacy'):
+    route_rules(source)
     cfg = copy.deepcopy(source)
     outs = cfg.setdefault('outbounds', [])
     if not outs:
@@ -238,8 +300,7 @@ def patch_config(source, domains, index, sniff=False, socks_style='legacy'):
         raise ValueError('已存在脚本管理的出站；请先恢复原配置，或手动调整现有分流。')
     route = cfg.setdefault('routing', {})
     rules = route.setdefault('rules', [])
-    if not 0 <= index <= len(rules):
-        raise ValueError('rule-index 超出范围。')
+    safe_position(rules, index)
     if not domains:
         raise ValueError('域名列表为空。')
     settings = {'servers': [{'address': '127.0.0.1', 'port': 40000}]}
@@ -273,7 +334,7 @@ def check_service_config(binary, args, cwd, config):
         raise ValueError('服务主进程不是 Xray 或 V2Ray。面板请使用 export，不要直接覆盖生成的配置。')
     configs = []
     if v2ray:
-        if args[1:2] != ['run'] or Path(config).suffix.lower() != '.json':
+        if args[1:2] != ['run']:
             raise ValueError('V2Ray 自动配置要求 V2Fly v5 的 run 子命令和传统单文件 JSON。')
         # Go flag parsing stops at the first positional argument. Check the
         # complete argv before trusting any file option later in the command.
@@ -297,7 +358,11 @@ def check_service_config(binary, args, cwd, config):
         elif any(arg.startswith(k + '=') for k in ('-c', '--c', '-config', '--config')):
             configs.append(arg.split('=', 1)[1])
     resolved = [(cwd / p).resolve() for p in configs]
-    if resolved != [Path(config).resolve()]:
+    if v2ray and any(p.suffix.lower() != '.json' for p in resolved):
+        raise ValueError('V2Ray 需要单文件 JSON。')
+    if config is None and len(resolved) == 1 and resolved[0].is_file():
+        return str(resolved[0])
+    if config is None or resolved != [Path(config).resolve()]:
         raise ValueError('实际进程不是仅加载指定的单个配置文件；请使用 export，或核对 systemctl cat。')
     return str(binary)
 
@@ -345,7 +410,7 @@ def stopped_service_context(service, config):
 
 
 def service_context(service, config, *, allow_stopped=False):
-    if not re.fullmatch(r'[A-Za-z0-9_.@-]+\.service', service):
+    if not re.fullmatch(SERVICE_RE, service):
         raise ValueError('service 必须是 systemd 服务名称，例如 xray.service。')
     state = service_properties(service, 'MainPID', 'ActiveState')
     pid = int(state.get('MainPID', '0'))
@@ -353,6 +418,10 @@ def service_context(service, config, *, allow_stopped=False):
         if allow_stopped and state.get('ActiveState') in ('inactive', 'failed'):
             return stopped_service_context(service, config)
         raise ValueError('代理服务没有可验证的运行进程，请检查 systemd 服务状态。')
+    return process_config(pid, config)
+
+
+def process_config(pid, config=None):
     args = Path(f'/proc/{pid}/cmdline').read_bytes().decode().strip('\0').split('\0')
     binary = Path(f'/proc/{pid}/exe').resolve()
     cwd = Path(f'/proc/{pid}/cwd').resolve()
@@ -491,7 +560,7 @@ def install_warp(_):
             ui.message('ok', 'WARP SOCKS5 实际请求成功。')
             return
         time.sleep(max(0, min(2, deadline - time.monotonic())))
-    raise ValueError('WARP 未通过连通性检查。未修改 Xray，请查看 journalctl -u warp-svc。')
+    raise ValueError('WARP 未通过连通性检查。未修改代理配置，请查看 journalctl -u warp-svc。')
 
 
 def domains_for(args):
@@ -517,6 +586,16 @@ def export(args):
     ui.message('info', '请合并到面板或完整配置中，再由 Xray 校验；片段不是完整 config。')
 
 
+@contextmanager
+def staging_plan():
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+    with tempfile.TemporaryDirectory(prefix='.prepare-', dir=BASE) as tmp:
+        stage = Path(tmp)
+        plan = BASE / f'plan-{stamp}-{stage.name[-8:]}'
+        yield stage, plan
+        stage.rename(plan)
+
+
 def prepare(args):
     path = Path(args.config).resolve(strict=True)
     original = read_config(path)
@@ -532,28 +611,25 @@ def prepare(args):
     binary = service_context(args.service, path)
     if is_v2ray(binary) and ('router' in cfg or args.add_sniffing):
         raise ValueError('V2Ray 自动配置仅支持传统 JSON，且应保留现有嗅探设置。')
-    stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + str(time.time_ns())[-6:]
-    plan = BASE / ('plan-' + stamp)
-    plan.mkdir(mode=0o700)
-    (plan / 'original.json').write_bytes(original)
-    candidate = plan / 'candidate.json'
     index = args.rule_index if args.rule_index is not None else 0
     domains = domains_for(args)
-    modified = patch_config(cfg, domains, index, args.add_sniffing)
-    save(candidate, modified)
-    try:
-        validate(binary, candidate)
-    except subprocess.CalledProcessError:
-        if is_v2ray(binary):
-            raise
-        ui.message('info', '当前内核未接受旧版 SOCKS 字段，尝试新版格式…')
-        modified = patch_config(cfg, domains, index, args.add_sniffing, 'current')
-        save(candidate, modified)
-        validate(binary, candidate)
-    save(plan / 'manifest.json', {'config': str(path), 'service': args.service, 'binary': binary,
-                                'original_sha256': hashlib.sha256(original).hexdigest(),
-                                'candidate_sha256': digest(candidate),
-                                'domains': domains, 'rule_index': index})
+    with staging_plan() as (stage, plan):
+        (stage / 'original.json').write_bytes(original)
+        candidate = stage / 'candidate.json'
+        save(candidate, patch_config(cfg, domains, index, args.add_sniffing))
+        try:
+            validate(binary, candidate)
+        except subprocess.CalledProcessError:
+            if is_v2ray(binary):
+                raise
+            ui.message('info', '尝试新版 SOCKS 字段…')
+            save(candidate, patch_config(cfg, domains, index, args.add_sniffing, 'current'))
+            validate(binary, candidate)
+        save(stage / 'manifest.json', {
+            'config': str(path), 'service': args.service, 'binary': binary,
+            'original_sha256': hashlib.sha256(original).hexdigest(),
+            'candidate_sha256': digest(candidate), 'domains': domains, 'rule_index': index,
+            'domain_source': 'custom' if args.domains else 'builtin'})
     ui.message('ok', '候选配置已生成并校验，尚未修改运行配置。')
     ui.detail('备份与候选配置目录', plan)
     ui.command('warp-xray apply --plan ' + str(plan))
@@ -598,38 +674,45 @@ def restart_xray(service):
     ui.message('info', '正在重启代理服务，现有连接会短暂中断…')
     run(['systemctl', 'restart', service])
     deadline = time.monotonic() + 8
-    previous_pid = None
+    previous_pid = stable_since = None
     while time.monotonic() < deadline:
         state = service_properties(service, 'ActiveState', 'SubState', 'MainPID')
         if state.get('ActiveState') in ('failed', 'inactive'):
             break
         pid = state.get('MainPID')
         if state.get('SubState') == 'running' and pid and pid != '0':
-            if pid == previous_pid:
-                return
-            previous_pid = pid
+            if pid != previous_pid:
+                previous_pid, stable_since = pid, time.monotonic()
+            elif time.monotonic() - stable_since >= 2:
+                return pid
         else:
-            previous_pid = None
+            previous_pid = stable_since = None
         time.sleep(0.5)
     raise ValueError(f'{service} 未达到稳定运行状态，请查看 systemd 日志。')
+
+
+def verify_restart(service, path, content):
+    pid = restart_xray(service)
+    service_context(service, path)
+    if isinstance(pid, str) and service_properties(service, 'MainPID').get('MainPID') != pid:
+        raise ValueError('服务在启动校验期间再次重启。')
+    verified_bytes(path, hashlib.sha256(content).hexdigest(), '服务启动后配置发生变化。')
 
 
 def switch_config(m, before, after, reason):
     path, service = m['config'], m['service']
     replace_bytes(path, after, hashlib.sha256(before).hexdigest())
     try:
-        restart_xray(service)
-        service_context(service, path)
+        verify_restart(service, path, after)
     except (Exception, KeyboardInterrupt) as failure:
         try:
             replace_bytes(path, before, hashlib.sha256(after).hexdigest())
         except (ValueError, OSError) as rollback:
             raise ValueError(f'{reason}（{failure}）。无法写回操作前的配置：{rollback}') from rollback
         try:
-            restart_xray(service)
-            service_context(service, path)
+            verify_restart(service, path, before)
         except (Exception, KeyboardInterrupt) as restart:
-            raise ValueError(f'{reason}（{failure}）。配置文件已回滚，但 代理服务未能启动：{restart}') from restart
+            raise ValueError(f'{reason}（{failure}）。配置文件已回滚，但代理服务未能启动：{restart}') from restart
         if isinstance(failure, KeyboardInterrupt):
             ui.message('warn', '已恢复操作前的配置，代理服务已重新启动。')
             raise
@@ -639,6 +722,8 @@ def switch_config(m, before, after, reason):
 def apply(args):
     plan = Path(args.plan).resolve(strict=True)
     m = load(plan / 'manifest.json')
+    if 'previous_sha256' in m:
+        raise ValueError('规则更新计划不能使用 apply。请使用 update-rules。')
     if (plan / 'applied').exists():
         raise ValueError('计划已经应用，不重复执行。')
     verified_bytes(m['config'], m['original_sha256'],
@@ -649,7 +734,7 @@ def apply(args):
     binary = service_context(m['service'], m['config'])
     validate_config_bytes(binary, plan, candidate)
     if not probe()[0]:
-        raise ValueError('WARP 实际请求失败，拒绝应用。')
+        raise ValueError('WARP 实际请求失败，拒绝应用。请检查 warp-xray status 或运行 warp-xray install-warp。')
     switch_config(m, original, candidate, '新配置启动失败')
     (plan / 'applied').write_text('applied\n')
     ui.message('ok', '新配置已应用，代理服务已启动。')
@@ -683,7 +768,7 @@ def cleanup(args, restoring=False):
     m = load(plan / 'manifest.json')
     expected = m['original_sha256'] if restoring else m['candidate_sha256']
     if (not restoring and not (plan / 'applied').exists()) or digest(m['config']) != expected:
-        raise ValueError('请先应用并验证 代理分流计划，再清理旧配置。')
+        raise ValueError('请先应用并验证代理分流计划，再清理旧配置。')
     if not restoring and not probe()[0]:
         raise ValueError('WARP 不可用，暂不清理。')
     backup = plan / ('legacy-' + str(time.time_ns()))
@@ -738,6 +823,7 @@ def cleanup(args, restoring=False):
     ui.message('ok', '旧分流规则、开机服务和已识别的管理命令已清理。')
     ui.detail('清理前备份', backup)
     ui.message('info', 'redsocks 可能由其他服务共用，仍然保留。')
+    return backup
 
 
 def checked_uninstall_plan(plan):
@@ -774,6 +860,92 @@ def select_uninstall_plan(explicit=None):
     return matches[0]
 
 
+def inspect_rules(cfg):
+    """Recognize only our exact pair of outbounds and adjacent routes."""
+    rules = route_rules(cfg)
+    outs = [o for o in cfg.get('outbounds', []) if o.get('tag') in (TAG, BLOCK)]
+    indexes = [i for i, r in enumerate(rules) if r.get('outboundTag') in (TAG, BLOCK)]
+    if not outs and not indexes:
+        return '未配置', [], None
+    invalid = ('残缺或冲突', [], None)
+    if len(indexes) != 2 or indexes[1] != indexes[0] + 1:
+        return invalid
+    i = indexes[0]
+    match = rules[i].get('domain')
+    if not isinstance(match, list) or not match or not all(
+            isinstance(d, str) and d.startswith('domain:') for d in match):
+        return invalid
+    domains = [d[7:] for d in match]
+    for style in ('legacy', 'current'):
+        sample = patch_config({'outbounds': [{'protocol': 'freedom'}]}, domains, 0, socks_style=style)
+        if outs == sample['outbounds'][1:] and rules[i:i+2] == sample['routing']['rules']:
+            safe_position(rules, i)
+            label = ('与内置清单一致' if domains == DOMAINS else
+                     '旧版清单可更新' if domains in HISTORICAL_DOMAINS else '自定义清单')
+            return label, domains, i
+    return invalid
+
+
+def verified_rule_plan(explicit):
+    plan, m = select_uninstall_plan(explicit)
+    before = verified_bytes(m['config'], m['candidate_sha256'], '配置已恢复或已被修改，停止更新。')
+    cfg = parse_config(before)
+    label, domains, index = inspect_rules(cfg)
+    if index is None or domains != m.get('domains') or index != m.get('rule_index'):
+        raise ValueError(f'当前规则与备份计划不一致（{label}），停止自动更新。')
+    source = m.get('domain_source')
+    if source != 'builtin' and not (source is None and domains in HISTORICAL_DOMAINS):
+        raise ValueError('保留自定义或来源不明的清单，不自动替换。')
+    return plan, m, before, cfg, domains, index
+
+
+def update_rules(args):
+    plan, m, before, cfg, domains, index = verified_rule_plan(args.plan)
+    ui.section('更新 Google 分流规则', '仅修改两个托管路由的域名清单。')
+    ui.detail('配置', m['config'])
+    if set(domains) == set(DOMAINS):
+        ui.message('ok', '域名已是当前版本，未写入配置或重启服务。')
+        return
+    if 'domain_source' not in m:
+        ui.message('warn', '旧计划的清单与历史内置版本一致。若曾自定义此清单，请取消。')
+    ui.detail('新增', '  '.join(sorted(set(DOMAINS) - set(domains))) or '无')
+    ui.detail('删除', '  '.join(sorted(set(domains) - set(DOMAINS))) or '无')
+    if not ui.confirm('确认更新并短暂重启代理服务？'):
+        return
+    with mutation_lock():
+        if verified_rule_plan(plan)[:3] != (plan, m, before):
+            raise ValueError('确认期间计划发生变化，停止更新。')
+        original = verified_bytes(plan / 'original.json', m['original_sha256'], '首次备份校验失败。')
+        binary = service_context(m['service'], m['config'])
+        if is_v2ray(binary) and 'router' in cfg:
+            raise ValueError('仅支持 V2Ray 传统 JSON。')
+        for rule in cfg['routing']['rules'][index:index+2]:
+            rule['domain'] = ['domain:' + domain for domain in DOMAINS]
+        with staging_plan() as (stage, updated):
+            (stage / 'original.json').write_bytes(original)
+            (stage / 'previous.json').write_bytes(before)
+            save(stage / 'candidate.json', cfg)
+            after = read_config(stage / 'candidate.json')
+            validate_config_bytes(binary, stage, after)
+            if not probe()[0]:
+                raise ValueError('WARP 出口不可用，未更新分流。')
+            save(stage / 'manifest.json', dict(m, binary=binary, domains=DOMAINS,
+                 domain_source='builtin', previous_plan=plan.name,
+                 previous_sha256=m['candidate_sha256'], candidate_sha256=hashlib.sha256(after).hexdigest()))
+        switch_config(m, before, after, '更新失败')
+        (updated / 'applied').write_text('applied\n')
+    ui.message('ok', '已更新分流。保留首次原配置和更新前的版本。')
+    ui.detail('备份目录', updated)
+
+
+def check_shared_key():
+    if WARP_KEY.exists():
+        for source in [Path('/etc/apt/sources.list'), *WARP_REPO.parent.iterdir()]:
+            if source != WARP_REPO and source.is_file() and source.suffix in ('.list', '.sources'):
+                if str(WARP_KEY) in source.read_text():
+                    raise ValueError('其他 APT 源仍引用 WARP 密钥，请先人工处理：' + str(source))
+
+
 def preflight_uninstall(plan, m):
     # No other tracked config may still depend on the WARP package.
     for directory in BASE.glob('plan-*'):
@@ -797,12 +969,7 @@ def preflight_uninstall(plan, m):
         lines = [s.strip() for s in WARP_REPO.read_text().splitlines() if s.strip() and not s.lstrip().startswith('#')]
         if any('https://pkg.cloudflareclient.com/' not in s for s in lines):
             raise ValueError('Cloudflare 源文件含其他内容，拒绝自动删除。')
-    # A shared signing key must not be removed while another source uses it.
-    if WARP_KEY.exists():
-        for source in WARP_REPO.parent.iterdir():
-            if source != WARP_REPO and source.is_file() and source.suffix in ('.list', '.sources'):
-                if str(WARP_KEY) in source.read_text():
-                    raise ValueError('其他 APT 源仍引用 WARP 密钥，请先人工处理：' + str(source))
+    check_shared_key()
     old = Path('/usr/local/bin/warp-google')
     oldunit = Path('/etc/systemd/system/warp-google.service')
     chain = (run(['iptables', '-w', '5', '-t', 'nat', '-S', 'WARP_GOOGLE'],
@@ -826,7 +993,7 @@ def restore_for_uninstall(plan, m):
     elif current == m['original_sha256']:
         # The file may already be restored, but the live process may still have
         # old rules. Restart it before disconnecting WARP.
-        restart_xray(m['service'])
+        verify_restart(m['service'], m['config'], read_config(plan / 'original.json'))
     else:
         raise ValueError('当前 config 已有后续修改，停止卸载以保留这些修改。')
     service_context(m['service'], m['config'])
@@ -878,7 +1045,7 @@ def finish_uninstall(archive):
     ui.section('卸载完成')
     ui.message('ok', '原始 config 已恢复，WARP、健康检查与管理工具已移除。')
     ui.detail('保留的原始配置及卸载前备份', archive)
-    ui.message('info', 'Xray 与共享依赖仍然保留，旧透明代理不会重新启用。')
+    ui.message('info', '代理内核与共享依赖仍然保留，旧透明代理不会重新启用。')
 
 
 def uninstall(args):
@@ -897,6 +1064,7 @@ def uninstall(args):
             raise ValueError('卸载计划在确认期间发生变化，请重新检查。')
         preflight_uninstall(confirmed_plan, confirmed_manifest)
         execute_uninstall(confirmed_plan, confirmed_manifest)
+        return True
 
 
 def execute_uninstall(plan, m):
@@ -910,13 +1078,12 @@ def execute_uninstall(plan, m):
             shutil.copy2(path, archive / path.name)
     save(archive / 'uninstall.json', {'config': m['config'], 'service': m['service'],
                                     'plan': str(plan), 'stage': 'backed-up'})
-    ui.section('01 · 恢复 代理原配置')
+    ui.section('01 · 恢复代理原配置')
     restore_for_uninstall(plan, m)
     # An offline WARP must not prevent removing legacy rules during uninstall.
     if Path('/usr/local/bin/warp-google').exists():
-        cleanup(argparse.Namespace(plan=str(plan)), restoring=True)
-    # Preserve the legacy cleanup backup created after the initial snapshot.
-    shutil.copytree(BASE, archive / 'state', dirs_exist_ok=True, symlinks=True)
+        extra = cleanup(argparse.Namespace(plan=str(plan)), restoring=True)
+        shutil.copytree(extra, archive / 'state' / plan.name / extra.name, symlinks=True)
     save(archive / 'uninstall.json', {'config': m['config'], 'service': m['service'],
                                     'plan': str(plan), 'stage': 'config-restored'})
     ui.section('02 · 移除 WARP 与健康检查')
@@ -936,7 +1103,7 @@ def write_health_file(path, content):
         Path(name).unlink(missing_ok=True)
 
 
-def read_health_state(path):
+def read_health_state(path, *, readonly=False):
     state = {'failures': 0, 'last_restart': 0}
     try:
         previous = load(path) if path.exists() else state
@@ -944,8 +1111,19 @@ def read_health_state(path):
         last_restart = previous['last_restart']
         if type(failures) is not int or failures < 0 or type(last_restart) not in (int, float) or not 0 <= last_restart < float('inf'):
             raise ValueError('无效的健康检查状态')
-        return {'failures': min(failures, 3), 'last_restart': last_restart}
+        state = {'failures': min(failures, 3), 'last_restart': last_restart}
+        retry = previous.get('retry', 0)
+        next_try = previous.get('next_try', 0)
+        if type(retry) is not int or not 0 <= retry <= 3 or type(next_try) not in (int, float) or not 0 <= next_try < float('inf'):
+            raise ValueError('无效的重连时间')
+        if retry:
+            state.update(retry=retry, next_try=next_try)
+        if previous.get('action') in ('重连', '重启服务'):
+            state['action'] = previous['action']
+        return state
     except (ValueError, TypeError, KeyError) as exc:
+        if readonly:
+            raise ValueError('健康检查状态损坏，等待下次检查修复。') from exc
         ui.message('warn', f'健康检查状态损坏，将重新计数：{exc}')
         write_health_file(path, json.dumps(state) + '\n')
         return state
@@ -978,50 +1156,79 @@ def recover_warp(connect_seconds=6):
     return False
 
 
+def recovery_enabled():
+    timer = HEALTH_UNITS[0]
+    return (timer.is_file() and owns_health_unit(timer) and
+            run(['systemctl', 'is-active', '--quiet', timer.name],
+                check=False, capture=True, timeout=3).returncode == 0)
+
+
+def restart_delay(state, now):
+    elapsed = now - state['last_restart']
+    return RESTART_COOLDOWN - elapsed if state['last_restart'] and 0 <= elapsed < RESTART_COOLDOWN else 0
+
+
 def check_warp_health(statepath):
+    # The watchdog lock serializes state writes. Reserve the admin lock for recovery.
     state = read_health_state(statepath)
     previous = state.copy()
+
+    def persist():
+        if state != previous:
+            write_health_file(statepath, json.dumps(state) + '\n')
+
+    def healthy():
+        state['failures'] = 0
+        state.pop('retry', None)
+        state.pop('next_try', None)
+        if previous['failures']:
+            ui.message('ok', 'WARP 代理已恢复。')
+        persist()
+
     ok, _, diagnostic = probe(timeout=8)
     if ok:
-        if previous['failures']:
-            ui.message('ok', 'WARP 代理恢复。')
-        state['failures'] = 0
-    else:
-        state['failures'] = min(state['failures'] + 1, 3)
-        if state['failures'] < 3:
-            ui.message('warn', f'WARP 检测失败（{state["failures"]}/3）：{diagnostic}')
-        else:
-            fallback_ok, _, fallback_error = probe(timeout=6, url=HEALTH_FALLBACK_URL)
-            if fallback_ok:
-                ui.message('info', '备用地址确认 WARP 可用。')
-                state['failures'] = 0
-            elif not 0 <= time.time() - state['last_restart'] < 900:
-                ui.message('warn', f'WARP 两个检测地址均不可用，尝试连接：{diagnostic}；{fallback_error}')
-                if recover_warp():
-                    state['failures'] = 0
-                    ui.message('ok', 'WARP 已连接并通过代理检测。')
-                else:
-                    ui.message('warn', '重新连接未恢复代理，正在重启 warp-svc。')
-                    # Record the attempt before dispatch. A timed-out systemctl can
-                    # leave a systemd job in flight, so it also needs cooldown.
-                    state['last_restart'] = time.time()
-                    write_health_file(statepath, json.dumps(state) + '\n')
-                    previous = state.copy()
-                    run(['systemctl', 'restart', 'warp-svc.service'], timeout=20)
-                    if recover_warp(connect_seconds=12):
-                        state['failures'] = 0
-                        ui.message('ok', 'WARP 重启后已通过代理检测。')
-                    else:
-                        ui.message('warn', 'WARP 重启后代理仍不可用，将继续检测。')
-    if state != previous:
-        write_health_file(statepath, json.dumps(state) + '\n')
+        return healthy()
+    state['failures'] = min(state['failures'] + 1, 3)
+    if state['failures'] < 3:
+        ui.message('warn', f'WARP 检测失败（{state["failures"]}/3）  {diagnostic}')
+        return persist()
+    if 0 < state.get('next_try', 0) - time.time() <= 240:
+        return persist()
+    fallback_ok, _, fallback_error = probe(timeout=6, url=HEALTH_FALLBACK_URL)
+    if fallback_ok:
+        ui.message('info', '备用地址确认 WARP 可用。')
+        return healthy()
+    persist()
+    with mutation_lock():
+        if not recovery_enabled():
+            return
+        # Setup or a manual reconnect could have completed during the probes.
+        if probe(timeout=4)[0]:
+            return healthy()
+        ui.message('warn', f'两个检测地址均不可用，尝试重连。{diagnostic} / {fallback_error}')
+        state['action'] = '重连'
+        if recover_warp():
+            return healthy()
+        now = time.time()
+        retry = min(state.get('retry', 0) + 1, 3)
+        state.update(retry=retry, next_try=now + (60, 120, 240)[retry - 1])
+        if restart_delay(state, now):
+            ui.message('warn', '重连失败，服务重启仍在冷却。将按退避时间重试连接。')
+            return persist()
+        ui.message('warn', '重连失败，正在重启 warp-svc。')
+        # Even a timed-out systemctl can have dispatched a job.
+        state.update(last_restart=now, action='重启服务')
+        persist()
+        run(['systemctl', 'restart', 'warp-svc.service'], timeout=20)
+        if recover_warp(connect_seconds=12):
+            return healthy()
+        ui.message('warn', '重启后代理仍不可用，将继续检测。')
 
 
 def watchdog(_):
     import fcntl
     try:
-        # Keep the old watchdog lock while users migrate running services.
-        with mutation_lock(), open('/run/warp-xray-health.lock', 'a') as lock:
+        with open('/run/warp-xray-health.lock', 'a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             check_warp_health(BASE / 'health-state.json')
     except BlockingIOError:
@@ -1083,117 +1290,315 @@ def enable_health(_):
     run(['systemctl', 'daemon-reload'])
     run(['systemctl', 'enable', '--now', 'warp-xray-health.timer'])
     ui.message('ok', '健康检查已启用。')
-    ui.text('约每分钟检查；连续 3 次失败后恢复服务，恢复间隔至少 15 分钟。', 'muted')
+    ui.text('约每分钟检查，连续 3 次失败后复核并重连。服务重启至少间隔 15 分钟。', 'muted')
+
+
+def local_units(timeout=4):
+    names = ['warp-svc.service', 'warp-xray-health.timer', 'xray*.service', 'v2ray*.service']
+    # Include nonstandard unit names previously configured through this tool.
+    for manifest in BASE.glob('plan-*/manifest.json'):
+        try:
+            name = load(manifest).get('service')
+            if isinstance(name, str) and re.fullmatch(SERVICE_RE, name) and name not in names:
+                names.append(name)
+        except (OSError, ValueError):
+            continue
+    try:
+        result = run(['systemctl', 'show', '--all', '--no-pager',
+                      '--property=Id,LoadState,ActiveState,UnitFileState,MainPID', '--', *names],
+                     check=False, capture=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    units = {}
+    for block in re.split(r'\n\s*\n', result.stdout.strip()):
+        unit = dict(row.split('=', 1) for row in block.splitlines() if '=' in row)
+        if unit.get('Id'):
+            units[unit['Id']] = unit
+    return units
+
+
+def running_configs(units):
+    configs = {}
+    for name, unit in units.items():
+        if name == 'warp-svc.service' or not re.fullmatch(SERVICE_RE, name):
+            continue
+        try:
+            pid = int(unit.get('MainPID', 0))
+            if pid > 0 and unit.get('ActiveState') == 'active':
+                configs[name] = process_config(pid)
+        except (OSError, ValueError, RuntimeError):
+            continue
+    return configs
+
+
+def unit_text(units, name):
+    unit = units.get(name, {})
+    if unit.get('LoadState') == 'not-found':
+        return '未安装'
+    state = unit.get('ActiveState', 'unknown')
+    return {'active': '运行中', 'inactive': '已停止', 'failed': '启动失败',
+            'activating': '启动中', 'unknown': '未知'}.get(state, state)
+
+
+def overview(units):
+    names = ['warp-svc.service', 'warp-xray-health.timer']
+    names += [n for n in units if n not in names and units[n].get('LoadState') == 'loaded']
+    lines = []
+    for name in names:
+        label = {'warp-svc.service': 'WARP 服务', 'warp-xray-health.timer': '健康检查 ',
+                 'v2ray.service': 'V2Ray    ', 'xray.service': 'Xray     '}.get(
+            name, name.removesuffix('.service'))
+        state = unit_text(units, name)
+        extra = ''
+        if name in ('warp-svc.service', 'warp-xray-health.timer'):
+            enabled = units.get(name, {}).get('UnitFileState')
+            if enabled in ('enabled', 'disabled'):
+                extra = '    开机自启' + ('已开启' if enabled == 'enabled' else '已关闭')
+        color = 'ok' if state == '运行中' else 'error' if state == '启动失败' else 'warn'
+        if ui.width() < 40 or len(label) > 10:
+            lines.append(ui.formatted(f'{label.strip()}  {state}{extra}', color))
+        else:
+            lines.append('  ' + label + '    ' + ui.paint(state, color) + ui.paint(extra, 'muted'))
+    return '\n'.join(lines)
+
+
+def show_health_summary():
+    try:
+        state = read_health_state(BASE / 'health-state.json', readonly=True)
+    except (OSError, ValueError) as exc:
+        ui.message('warn', str(exc))
+        return
+    now = time.time()
+    items = [f'连续失败 {state["failures"]} / 3']
+    if 'action' in state:
+        items.append('上次操作 ' + state['action'])
+    for label, delay in [('重连等待', state.get('next_try', 0) - now),
+                         ('重启冷却', restart_delay(state, now))]:
+        if delay > 0:
+            items.append(f'{label} {int(delay + 0.99)} 秒')
+    ui.text('   '.join(items), 'warn' if state['failures'] else 'muted')
+
+
+def show_routing(units):
+    targets = running_configs(units)
+    if not targets:
+        ui.message('warn', '未识别到运行中的单文件代理服务。请核对服务名和启动参数。')
+        return
+    for service, path in targets.items():
+        try:
+            cfg = load(path)
+            label, domains, i = inspect_rules(cfg)
+            protocols = sorted({x['protocol'] for x in cfg.get('inbounds', [])
+                                if isinstance(x.get('protocol'), str)})
+            ui.detail(service, ', '.join(protocols) or '未识别入站')
+            ui.detail('配置文件', path)
+            if i is None:
+                ui.message('warn', '分流规则  ' + label)
+            else:
+                ui.detail('分流规则', f'{label}  ·  {len(domains)} 个域名  ·  客户端命中未验证')
+        except (OSError, ValueError) as exc:
+            ui.message('warn', f'{service}  {exc}')
+
+
+def client_status():
+    if not shutil.which('warp-cli'):
+        return False, '找不到 warp-cli，请检查 WARP 安装。'
+    try:
+        result = run(['warp-cli', '--accept-tos', 'status'], check=False, capture=True, timeout=5)
+        return result.returncode == 0, result.stdout.strip() or result.stderr.strip() or '未返回状态'
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, str(exc)
 
 
 def status(args):
-    ui.section('运行状态', '服务状态与真实代理请求分别检查。')
-    if not shutil.which('warp-cli'):
-        ui.message('warn', '尚未检测到 WARP 客户端。')
-        ui.command('warp-xray install-warp')
-        return
-    try:
-        client = run(['warp-cli', '--accept-tos', 'status'], check=False, capture=True, timeout=5)
-    except subprocess.TimeoutExpired:
-        ui.message('warn', 'WARP 客户端状态查询超时。')
-    else:
-        detail = client.stdout.strip() or client.stderr.strip() or '未返回状态'
-        if client.returncode:
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    quick = getattr(args, 'quick', False)
+    ui.section('运行状态', '仅查询本地服务' if quick else '本地服务与 WARP 出口分别检查')
+    families = {None: '自动', 'ipv4': 'IPv4', 'ipv6': 'IPv6'}
+    with ThreadPoolExecutor(max_workers=2 if quick else 5) as pool:
+        units_job = pool.submit(local_units)
+        client_job = pool.submit(client_status)
+        checks = {} if quick else {pool.submit(probe, f): f for f in families}
+        units = units_job.result()
+        print(overview(units), flush=True)
+        if units.get('warp-xray-health.timer', {}).get('ActiveState') == 'active':
+            show_health_summary()
+        show_routing(units)
+        ok, detail = client_job.result()
+        if not ok:
             ui.message('warn', 'WARP 客户端状态查询失败。')
         ui.detail('WARP 客户端', detail)
-    for name, label in [('warp-svc.service', 'WARP 服务'), ('warp-xray-health.timer', '健康检查计时器')]:
-        result = run(['systemctl', 'is-active', name], check=False, capture=True, timeout=5)
-        state = result.stdout.strip() or 'unknown'
-        ui.message('ok' if state == 'active' else 'warn', label + '：' + state)
-    enabled = run(['systemctl', 'is-enabled', 'warp-xray-health.timer'], check=False, capture=True, timeout=5)
-    ui.detail('健康检查开机启动', enabled.stdout.strip() or '未启用')
-    if getattr(args, 'quick', False):
-        return
-    ui.section('出口连通性', '正在并行测试 WARP 代理出口。')
-    families = (None, 'ipv4', 'ipv6')
-    with ThreadPoolExecutor(max_workers=len(families)) as pool:
-        results = list(pool.map(probe, families))
-    for family, (ok, fields, error) in zip(families, results):
-        label = {None: '自动选择', 'ipv4': 'IPv4 目标', 'ipv6': 'IPv6 目标'}[family]
-        ui.message('ok' if ok else 'warn', label + ('：代理请求通过' if ok else '：代理请求未通过'))
-        if fields.get('ip'):
-            ui.detail('出口 IP', fields['ip'])
-        if error:
-            ui.text(error, 'muted')
-        print('', flush=True)
-    ui.text('IPv4 / IPv6 通过 WARP 代理访问固定地址，并校验出口 IP 地址族。', 'muted')
-    ui.text('各项显示本次目标请求结果，VPS 入站能力需另行检查。', 'muted')
+        if quick:
+            return
+        ui.section('代理出口', '通过本机 SOCKS5 并行测试，单项目标失败不代表全部掉线。')
+        for job in as_completed(checks):
+            label = families[checks[job]]
+            try:
+                passed, fields, error = job.result()
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                passed, fields, error = False, {}, str(exc)
+            summary = '通过' if passed else '未通过'
+            print(ui.paint(f'  {label}    {summary}', 'ok' if passed else 'warn') +
+                  ('    ' + fields['ip'] if fields.get('ip') else ''), flush=True)
+            if error:
+                ui.text(error, 'muted')
+    ui.text('IPv4 / IPv6 检查代理出口地址族，不代表 VPS 入站能力。', 'muted')
 
 
-def ask_config():
+def ask_config(default='/usr/local/etc/xray/config.json'):
     while True:
-        config = ui.ask('Xray / V2Ray 配置文件绝对路径', default='/usr/local/etc/xray/config.json',
+        config = ui.ask('Xray / V2Ray 配置文件绝对路径', default=default,
                         hint='需要具体 JSON 文件，例如 config.json，不能只填写目录。')
         if not Path(config).is_absolute():
             ui.message('warn', '请填写以 / 开头的绝对路径。')
             continue
         try:
-            return config, load(config)
+            cfg = load(config)
+            route_rules(cfg)
+            return config, cfg
         except (OSError, ValueError) as exc:
             ui.message('warn', str(exc))
 
 
-def ask_service():
+def ask_service(default='xray.service'):
     while True:
-        service = ui.ask('systemd 服务名', default='xray.service', hint='填写服务名即可，不需要 /etc/systemd/system/ 路径。')
+        service = ui.ask('systemd 服务名', default=default, hint='填写服务名即可，不需要 /etc/systemd/system/ 路径。')
         if service.startswith('/') and service.endswith('.service'):
             service = Path(service).name
             ui.message('info', '已识别服务名：' + service)
-        if re.fullmatch(r'[A-Za-z0-9_.@-]+\.service', service):
+        if re.fullmatch(SERVICE_RE, service):
             return service
-        ui.message('warn', '服务名应类似 xray.service。')
+        ui.message('warn', '服务名应类似 xray.service 或 v2ray.service。')
+
+
+def choose_target():
+    choices = running_configs(local_units(timeout=2))
+    config, service = '/usr/local/etc/xray/config.json', 'xray.service'
+    if len(choices) == 1:
+        service, config = next(iter(choices.items()))
+        ui.detail('已识别', service)
+    elif choices:
+        options = list(choices.items())
+        for i, (name, path) in enumerate(options, 1):
+            ui.detail(f'{i}  {name}', path)
+        while True:
+            selected = ui.ask('选择服务编号，或输入 0 手动填写')
+            if selected == '0':
+                break
+            if selected in {str(i) for i in range(1, len(options) + 1)}:
+                service, config = options[int(selected) - 1]
+                break
+            ui.message('warn', '请输入列表中的编号。')
+    config, cfg = ask_config(config)
+    if not choices and '/v2ray/' in str(config):
+        service = 'v2ray.service'
+    service = ask_service(service)
+    binary = service_context(service, config)
+    if is_v2ray(binary) and 'router' in cfg:
+        raise ValueError('仅支持 V2Fly v5 的传统单文件 JSON。')
+    return config, cfg, service, binary
+
+
+def setup_warp(plan):
+    m = load(plan / 'manifest.json')
+    verified_bytes(m['config'], m['original_sha256'], '配置已变更，请重新运行 setup。')
+    service_context(m['service'], m['config'])
+    pristine = (not package_installed('cloudflare-warp') and not shutil.which('warp-cli')
+                and not any(p.exists() or p.is_symlink() for p in
+                            [WARP_KEY, WARP_REPO, *WARP_DIRS, *HEALTH_UNITS]))
+    receipt = {'kind': 'new' if pristine else 'existing'}
+    save(plan / 'warp-setup.json', receipt)
+    try:
+        install_warp(None)
+    finally:
+        if pristine:
+            for path in (WARP_REPO, WARP_KEY):
+                if path.is_file() and not path.is_symlink():
+                    receipt[path.name] = digest(path)
+            save(plan / 'warp-setup.json', receipt)
+
+
+def cleanup_setup(args):
+    plan = Path(args.plan).resolve(strict=True)
+    if plan.parent != BASE.resolve() or not plan.name.startswith('plan-'):
+        raise ValueError('请选择本工具的安装计划。')
+    ui.message('warn', '仅限中断的新装。将移除本次新增的 WARP 软件包和源文件。请确认没有其他程序使用。')
+    if ui.ask('输入 CLEANUP 确认清理，回车取消') != 'CLEANUP':
+        return
+    with mutation_lock():
+        plan, m = checked_uninstall_plan(plan)
+        receipt = load(plan / 'warp-setup.json')
+        if (receipt.get('kind') != 'new' or digest(m['config']) != m['original_sha256']
+                or any(BASE.glob('plan-*/applied')) or any(p.exists() for p in HEALTH_UNITS)
+                or any(p != plan and (p / 'manifest.json').exists() for p in BASE.glob('plan-*'))):
+            raise ValueError('发现已有安装、健康检查、其他计划或配置变更，停止清理。')
+        service_context(m['service'], m['config'])
+        paths = [p for p in (WARP_REPO, WARP_KEY) if p.name in receipt]
+        for path in paths:
+            if path.is_symlink() or (path.exists() and digest(path) != receipt[path.name]):
+                raise ValueError('源文件发生变化，停止清理。')
+        check_shared_key()
+        if package_installed('cloudflare-warp'):
+            apt(['purge', '-y', 'cloudflare-warp'])
+        for path in paths:
+            path.unlink(missing_ok=True)
+        (plan / 'warp-setup.json').unlink()
+    ui.message('ok', '已清理中断的新装。保留管理工具、备份和共享依赖。')
 
 
 def setup(_):
-    ui.section('WARP + Xray · 设置向导', 'Google 流量分流 · Debian 12 / 13+')
-    ui.text('修改前会备份并校验；应用配置时会短暂重启代理服务。', 'muted')
-    ui.section('01 · 准备 WARP')
-    if ui.confirm('安装 / 复用官方 WARP，并设置本地代理？', hint='选择 y 表示接受 Cloudflare 条款；现有注册会保留。'):
-        mutate(install_warp, None)
-    elif not probe()[0]:
-        raise ValueError('WARP SOCKS5 未就绪，先运行 warp-xray install-warp。')
-    ui.message('ok', 'WARP 本地代理可用。')
-    ui.section('02 · 选择 Xray / V2Ray 配置文件')
-    ui.text('使用面板或多文件配置时，请运行 warp-xray export 导出片段。', 'muted')
-    config, cfg = ask_config()
-    service = ask_service()
+    ui.section('Google 分流 · 设置向导', '单文件 JSON   /   Xray 或 V2Fly v5')
+    ui.section('01  核对配置和服务', '面板或多文件配置请使用 warp-xray export。')
+    config, cfg, service, binary = choose_target()
+    label, domains, position = inspect_rules(cfg)
     if managed_present(cfg):
-        ui.section('已检测到 WARP 分流')
-        ui.message('info', '跳过重复配置，保留原始备份。')
-        ui.command('warp-xray status')
-        ui.command('warp-xray uninstall')
+        if position is None:
+            raise ValueError('托管规则残缺或冲突，已停止。请核对出站和路由，保留原始备份。')
+        ui.message('info', f'跳过重复配置，保留原始备份。{label}，共 {len(domains)} 个域名。')
+        if domains != DOMAINS:
+            ui.command('warp-xray update-rules')
+        if not probe()[0]:
+            ui.message('warn', 'WARP 代理未通过检测，请先检查出口。')
+            ui.command('warp-xray status')
+            if ui.confirm('安装 / 复用官方 WARP 并设置本地代理？', hint='选择 y 表示接受 Cloudflare 条款。'):
+                mutate(install_warp, None)
         if ui.confirm('启用 / 更新健康检查？'):
             mutate(enable_health, None)
         return
-    rules = cfg.get('routing', {}).get('rules', [])
-    ui.section('03 · 设置 Google 分流')
-    index = ask_rule_index(rules)
-    sniff = not is_v2ray(service_context(service, config)) and ui.confirm('为缺少嗅探配置的入站补充域名嗅探？',
-                       hint='辅助识别 HTTP / TLS / QUIC 域名，仅用于路由；已有嗅探设置保留。')
-    ui.section('04 · 备份与校验候选配置')
+    ui.section('02  选择路由优先级')
+    index = ask_rule_index(route_rules(cfg))
+    sniff = not is_v2ray(binary) and ui.confirm('为缺少嗅探配置的入站补充域名嗅探？',
+                       hint='仅用于路由，保留现有嗅探设置。')
+    ui.section('03  备份与校验')
     plan = mutate(prepare, argparse.Namespace(config=config, service=service, rule_index=index,
                                               add_sniffing=sniff, domains=None, expected_config=cfg))
     ui.detail('配置文件', config)
     ui.detail('服务', service)
     ui.detail('新规则插入位置', index)
-    if not ui.confirm('现在应用候选配置并重启代理服务？', hint='会短暂中断现有连接；启动失败时尝试恢复原配置。'):
-        ui.message('info', '已保留候选配置，尚未修改 Xray。')
+    if not ui.confirm('继续设置 WARP 并应用分流？', hint='将短暂重启代理服务。启动失败时尝试恢复原配置。'):
+        ui.message('info', '已保留候选配置，尚未修改 WARP 或代理配置。')
         return
-    mutate(apply, argparse.Namespace(plan=str(plan)))
-    ui.section('05 · 可选维护功能')
+    ui.section('04  准备 WARP 并应用分流')
+    try:
+        if ui.confirm('安装 / 复用官方 WARP，并设置本地代理？',
+                      hint='选择 y 表示接受 Cloudflare 条款。选择 n 仅使用已就绪的本地代理。'):
+            mutate(setup_warp, plan)
+        mutate(apply, argparse.Namespace(plan=str(plan)))
+    except (Exception, KeyboardInterrupt):
+        receipt = plan / 'warp-setup.json'
+        if receipt.is_file() and load(receipt).get('kind') == 'new' and not (plan / 'applied').exists():
+            ui.message('warn', '若放弃本次新装，可单独清理本次新增的 WARP。')
+            ui.command('warp-xray cleanup-setup --plan ' + str(plan))
+        raise
+    ui.section('05  可选维护功能')
     if Path('/usr/local/bin/warp-google').exists():
-        if ui.confirm('备份并清理已识别的旧透明代理？', hint='适用于最初的 warp-g.sh，避免旧防火墙规则叠加。'):
+        if ui.confirm('备份并清理已识别的旧透明代理？', hint='适用于最初的 warp-g.sh。'):
             mutate(cleanup, argparse.Namespace(plan=str(plan)))
-    if ui.confirm('启用健康检查与有限自动恢复？', hint='约每分钟检查；连续 3 次失败才恢复 WARP，恢复间隔至少 15 分钟。'):
+    if ui.confirm('启用健康检查与有限自动恢复？', hint='约每分钟检查。连续 3 次失败后复核重连，服务重启至少间隔 15 分钟。'):
         mutate(enable_health, None)
     ui.section('配置完成')
-    ui.message('ok', '代理分流配置已应用。')
-    ui.message('info', '请用客户端测试 Google、其他网站与 IPv4 / IPv6。')
+    ui.message('ok', '代理分流配置已应用。请用客户端测试 Google 和其他网站。')
     ui.command('warp-xray status')
 
 
@@ -1202,41 +1607,108 @@ def disable_health(_):
     ui.message('ok', '健康检查已暂停，当前 WARP 连接不会被断开。')
 
 
+def obsolete_releases():
+    releases = INSTALL_ROOT / 'releases'
+    if releases.is_symlink() or releases.resolve() != releases.absolute() or not releases.is_dir():
+        return []
+    wrapper = WRAPPER.read_text()
+    match = re.search(re.escape(str(releases)) + r'[/\\]([0-9a-f]{40})[/\\]warp-xray\.py', wrapper)
+    if not match:
+        raise ValueError('无法确认当前管理工具版本，停止清理。')
+    keep = {match[1], Path(__file__).resolve().parent.name}
+    previous = INSTALL_ROOT / 'previous-release'
+    previous_id = previous.read_text().strip() if previous.is_file() else ''
+    if re.fullmatch('[0-9a-f]{40}', previous_id):
+        keep.add(previous_id)
+    references = [wrapper]
+    for unit in HEALTH_UNITS:
+        if unit.is_file():
+            references.append(unit.read_text())
+    for cmdline in Path('/proc').glob('[0-9]*/cmdline'):
+        try:
+            references.append(cmdline.read_bytes().decode(errors='replace'))
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+    candidates = []
+    for directory in releases.iterdir():
+        if (not re.fullmatch('[0-9a-f]{40}', directory.name) or not directory.is_dir()
+                or directory.is_symlink() or directory.name == match[1]):
+            continue
+        if (set(p.name for p in directory.iterdir()) == {'warp-xray.py', 'warp-xray.sh'}
+                and all(p.is_file() and not p.is_symlink() for p in directory.iterdir())):
+            candidates.append(directory)
+    candidates.sort(key=lambda d: d.stat().st_mtime_ns, reverse=True)
+    if candidates and (not previous_id or previous_id == match[1] or not (releases / previous_id).is_dir()):
+        keep.add(candidates[0].name)
+    return [d for d in candidates if d.name not in keep and not any(str(d) in r for r in references)]
+
+
+def prune(_):
+    candidates = obsolete_releases()
+    if not candidates:
+        ui.message('info', '没有可清理的旧工具版本。')
+        return
+    ui.section('清理旧工具版本', '保留当前和上一版，不清理备份或分流计划。')
+    for directory in candidates:
+        ui.detail('待移除', directory)
+    if not ui.confirm('确认删除以上目录？请先确认自定义服务未引用它们。'):
+        return
+    with mutation_lock():
+        if candidates != obsolete_releases():
+            raise ValueError('版本或引用已变化，请重新预览。')
+        for directory in candidates:
+            for name in ('warp-xray.py', 'warp-xray.sh'):
+                (directory / name).unlink()
+            directory.rmdir()
+    ui.message('ok', '已清理旧工具版本。')
+
+
 def menu(_):
     while True:
-        header = ui.section_text('WARP + Xray · 管理菜单', 'Google 流量分流 · Debian 12 / 13+')
-        items = ui.formatted('1  安装 / 配置 Google 分流\n2  查看运行状态与出口\n'
-                             '3  开启 / 更新健康检查\n4  暂停健康检查\n'
-                             '5  仅恢复 代理原配置（保留 WARP）\n'
-                             '6  完整卸载并恢复原配置\n0  退出')
-        choice = ui.ask('请选择操作', default='0', prefix=header + '\n' + items + '\n')
+        header = ui.section_text('WARP · Google 分流管理', 'Debian 12 / 13+    Xray / V2Ray')
+        summary = overview(local_units(timeout=1))
+        options = ('1   安装 / 配置分流', '2   查看状态与出口', '3   更新 Google 分流规则', '',
+                   '4   开启 / 更新健康检查', '5   暂停健康检查', '',
+                   '6   恢复原始配置（保留 WARP）', '7   完整卸载并恢复原配置',
+                   '8   清理旧工具版本', '0   退出')
+        items = '\n'.join(ui.formatted(line).replace(line[0], ui.paint(
+            line[0], 'warn' if line[0] == '7' else 'info'), 1) if line else '' for line in options)
+        choice = ui.ask('请选择操作', default='0', prefix=header + '\n' + summary + '\n\n' + items + '\n')
         if choice == '0':
-            ui.message('info', '已退出。')
             return
         try:
             if choice == '1':
                 setup(None)
             elif choice == '2':
-                status(None)
+                while True:
+                    status(None)
+                    if ui.ask('回车返回菜单    R 重新测试').lower() != 'r':
+                        break
+                continue
             elif choice == '3':
-                mutate(enable_health, None)
+                update_rules(argparse.Namespace(plan=None))
             elif choice == '4':
-                mutate(disable_health, None)
+                mutate(enable_health, None)
             elif choice == '5':
+                mutate(disable_health, None)
+            elif choice == '6':
                 directory = ui.ask('备份计划目录', hint='留空自动查找唯一匹配的已应用备份。')
                 plan, m = select_uninstall_plan(directory or None)
                 ui.detail('恢复目标', m['config'])
                 if digest(m['config']) == m['original_sha256']:
-                    ui.message('info', '文件内容已经是原配置；如需重新加载，请检查 代理服务。')
+                    ui.message('info', '文件已经是原配置。')
                 elif ui.confirm('恢复原配置并重启代理服务？', hint='仅恢复配置，WARP 与健康检查保留。'):
                     mutate(restore, argparse.Namespace(plan=str(plan)))
-            elif choice == '6':
-                uninstall(argparse.Namespace(plan=None))
-                return
-            else:
-                ui.message('warn', '请选择 0 到 6。')
+            elif choice == '7':
+                if uninstall(argparse.Namespace(plan=None)):
+                    return
                 continue
-        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            elif choice == '8':
+                prune(None)
+            else:
+                ui.message('warn', '请选择 0 到 8。')
+                continue
+        except (ValueError, OSError, subprocess.SubprocessError, KeyError) as exc:
             report_error(exc)
         ui.ask('按回车返回管理菜单')
 
@@ -1273,18 +1745,22 @@ def main():
     for cmd in ('apply', 'restore', 'cleanup-legacy'):
         q = sub.add_parser(cmd)
         q.add_argument('--plan', required=True)
+    sub.add_parser('prune', help='预览并清理旧工具版本')
+    sub.add_parser('cleanup-setup', help='清理中断的新装').add_argument('--plan', required=True)
+    sub.add_parser('update-rules', help='预览并更新托管的 Google 分流清单').add_argument('--plan')
     u = sub.add_parser('uninstall', help='先恢复原始 Xray / V2Ray 配置，再完整卸载 WARP 和工具；保留备份')
     u.add_argument('--plan', help='指定原始计划；默认寻找唯一匹配的已应用备份')
     args = p.parse_args()
     ui.no_color = args.no_color
     args.command = args.command or 'menu'
     root()
-    actions = {'menu': menu, 'uninstall': uninstall, 'setup': setup, 'install-warp': install_warp, 'prepare': prepare, 'apply': apply,
+    actions = {'update-rules': update_rules, 'prune': prune, 'cleanup-setup': cleanup_setup,
+               'menu': menu, 'uninstall': uninstall, 'setup': setup, 'install-warp': install_warp, 'prepare': prepare, 'apply': apply,
                'restore': restore, 'export': export, 'cleanup-legacy': cleanup,
                'enable-health': enable_health, 'watchdog': watchdog, 'status': status,
                'disable-health': disable_health, 'update-health': update_health}
     action = actions[args.command]
-    if args.command in ('status', 'menu', 'setup', 'watchdog', 'uninstall'):
+    if args.command in ('status', 'menu', 'setup', 'watchdog', 'uninstall', 'update-rules', 'prune', 'cleanup-setup'):
         action(args)
     else:
         mutate(action, args)
@@ -1297,6 +1773,6 @@ if __name__ == '__main__':
         print('', flush=True)
         ui.message('info', '操作已中止，终端日志已保留。')
         sys.exit(130)
-    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+    except (ValueError, OSError, subprocess.SubprocessError, KeyError) as exc:
         report_error(exc)
         sys.exit(1)

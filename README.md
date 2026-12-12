@@ -1,21 +1,33 @@
-# WARP + Xray Google 分流
+# WARP · Xray / V2Ray Google 分流
 
-保留 Cloudflare WARP 官方客户端，在现有 Xray 服务端按域名分流 Google。适用于 Debian 12、13；更高版本需官方软件源支持。
+在 Debian 12、13 服务器上使用 Cloudflare 官方 WARP 客户端。由现有 Xray 或 V2Fly v5 按域名分流。支持 VMess 入站，无需额外常驻管理进程。更高版本需官方软件源支持，暂不支持 Debian 11。
 
 ```text
-客户端 → VPS Xray ┬─ Google TCP → 本机 WARP SOCKS5 → Cloudflare
-                 └─ 其他流量 → 原有路由
+客户端 → Xray / V2Ray ┬─ 命中 Google TCP → 本机 WARP SOCKS5
+                      ├─ 命中 Google UDP → 拒绝
+                      └─ 其他流量 → 原有路由
 ```
+
+## 已安装的服务器
+
+先更新管理工具，再按需预览本机分流清单的变化。第一条命令不会重写代理配置。第二条仅在域名有变化并得到确认后修改配置和重启代理服务。
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/brian952700/warp-xray-debian/main/install.sh | sudo bash -s -- --download-only
+sudo warp-xray update-rules
+```
+
+已是 root 时可省略 sudo。工具更新与规则更新相互独立。仅更新工具后，已启用且使用管理入口的健康检查会在下一次执行时使用新逻辑。
 
 ## 一键安装
 
-服务器已有 curl 时执行：
+以 root 身份运行以下命令，普通用户将末尾的 `bash` 改为 `sudo bash`。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/brian952700/warp-xray-debian/main/install.sh | bash
 ```
 
-root 用户也可以使用 `| bash`。极简系统先安装 curl：
+极简系统先安装 curl 和根证书。
 
 ```bash
 sudo apt-get update && sudo apt-get install -y curl ca-certificates
@@ -30,13 +42,6 @@ sudo bash install-warp-xray.sh
 ```
 
 安装器解析 main 的当前提交，从同一提交下载程序并核对 SHA256，安装到 `/usr/local/lib/warp-xray/releases/`，创建 `warp-xray` 命令。校验用于检查文件一致性，不是独立的发布签名。GitHub API 限流或网络错误会停止安装；不会自动切到不可信镜像。
-
-只下载管理工具、不配置网络：
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/brian952700/warp-xray-debian/main/install.sh | sudo bash -s -- --download-only
-sudo warp-xray setup
-```
 
 ## 终端交互
 
@@ -55,23 +60,33 @@ sudo warp-xray --no-color status
 sudo env NO_COLOR=1 warp-xray
 ```
 
-以下预览由程序的真实菜单输出渲染，用于展示布局和配色，不是 VPS 运行状态截图：
+以下预览使用真实菜单输出和模拟服务状态。
 
 ![新版终端界面](terminal-preview.png)
 
 ## 设置向导
 
-向导会询问：
+1. 识别运行中的服务和配置路径。多个实例时手动选择，未识别时默认使用 `/usr/local/etc/xray/config.json` 和 `xray.service`，可修改。
+2. 核对路由顺序。API 和拦截规则留在前面，兜底规则放在分流之后。遇到旧式 `routing.settings.rules` 请先迁移。Xray 可选择补充缺失的嗅探配置。
+3. 先备份并用实际代理内核校验。确认后再选择安装或复用官方 WARP。应用时短暂重启代理服务，持续观察主进程约 2 秒，复核路径与文件哈希。启动失败时尝试回滚。
+4. 可选择清理已识别的旧透明代理、启用健康检查。
 
-1. 是否安装/复用 WARP、接受其条款并切换到本地代理模式。
-2. 单文件配置的绝对路径（默认 /usr/local/etc/xray/config.json）、systemd 服务名和路由插入位置。
-3. 是否补充缺失的嗅探配置、应用候选配置、清理已识别旧透明代理、启用健康检查。
-
-使用面板或多文件配置时，请单独运行 `warp-xray export` 导出待合并片段。
+面板和多文件配置请使用 `warp-xray export`。首次安装中断时，如有清理提示，请参考[维护说明](GUIDE.zh-CN.md#维护已安装的分流)。
 
 **V2Fly v5 + VMess** 同样可使用设置向导。请填写服务实际加载的传统单文件 JSON 路径（常见为 `/usr/local/etc/v2ray/config.json`），服务名填写 `v2ray.service` 或你的实际单元名。服务需使用 `v2ray run -c 配置文件` 启动。工具调用 `v2ray test` 校验配置，保留已有嗅探设置。域名分流要求连接携带域名，或由入站现有的嗅探设置识别域名。显式 `jsonv5` 格式及目录加载请使用手动配置。
 
-应用前备份并通过当前 Xray 校验；应用时重启 Xray，有短暂断连。失败则尝试恢复原配置。已被其他程序修改的配置会拒绝覆盖。保留原默认出站、非 Google 路由及现有嗅探配置。
+## 管理菜单
+
+| 按键 | 操作 |
+| --- | --- |
+| 1 | 安装或检查单文件分流 |
+| 2 | 查看本地服务和真实出口，按 R 重测 |
+| 3 | 预览并更新 Google 域名清单 |
+| 4 / 5 | 开启或暂停健康检查 |
+| 6 | 仅恢复首次原配置，保留 WARP |
+| 7 | 完整卸载并恢复原配置，需要输入 UNINSTALL |
+| 8 | 预览旧工具版本，确认后清理，保留当前与上一版 |
+| 0 | 退出 |
 
 ## 管理命令
 
@@ -111,7 +126,7 @@ sudo warp-xray uninstall
 `status` 通过 WARP 代理并行探测自动、IPv4、IPv6 三种目标。`status --quick` 仅查询本地服务和计时器。
 IPv4、IPv6 项分别使用 Cloudflare 的固定 HTTPS 地址，并校验返回的出口 IP 地址族。自动项成功表示该次 WARP 代理请求可用，单个固定目标失败时应结合自动项及业务请求判断。
 
-健康检查连续三次失败后会先用备用地址确认，再尝试连接。连接后仍无法通过代理测试时，才重启 WARP 服务。服务重启尝试至少间隔 15 分钟。使用新版安装器更新时，旧版健康检查单元会迁移到当前管理入口。
+健康检查约每分钟执行一次。连续三次失败后用备用地址确认，复核定时器和代理状态，再尝试重连。重连失败时按 1、2、4 分钟退避，后续维持 4 分钟。服务重启至少间隔 15 分钟，期间仍允许重连。正常检查不改写健康状态文件。菜单仅查询本地状态，完整出口测试可用菜单 2 或 `warp-xray status`。
 
 ```bash
 sudo journalctl -u warp-xray-health.service -n 60 --no-pager
@@ -121,15 +136,9 @@ sudo journalctl -u warp-xray-health.service -n 60 --no-pager
 
 ## 重复安装与完整卸载
 
-新版 setup/prepare 会提前检测已有的 WARP 出站或路由标记，跳过重复插入，不再询问规则位置，也不覆盖原始备份。setup 可选择更新健康检查。检测到标记不代表运行中的 Xray 已加载配置，仍需业务验证。
+重复设置会核验服务和分流结构。清单更新要求原始备份、候选配置、当前配置与托管规则一致。旧计划若与历史内置清单完全相同，会明确提示后再由用户确认。自定义清单、残缺规则和后续手改的配置不会自动覆盖。更新后仍可恢复首次原始配置。旧版回滚副本保存在新计划的 `previous.json`。
 
-已经安装旧版的服务器，先只更新工具，不重新配置：
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/brian952700/warp-xray-debian/main/install.sh | sudo bash -s -- --download-only
-```
-
-然后完整卸载：
+完整卸载前请确认服务器没有其他程序依赖 WARP。即使是复用的官方客户端，完整卸载也会移除它。
 
 ```bash
 sudo warp-xray uninstall
@@ -143,14 +152,14 @@ sudo warp-xray uninstall --plan /var/lib/warp-xray/plan-实际编号
 
 显示原配置和备份位置后，需要输入 `UNINSTALL` 确认。顺序为：
 
-1. 检查原备份及候选配置哈希、当前 config、实际 Xray 服务和原配置语法。
+1. 检查原备份及候选配置哈希、当前 config、实际代理服务和原配置语法。
 2. 将卸载前 config、原计划、相关服务与源文件备份到 `/var/backups/warp-xray/时间编号/`。
-3. 恢复原始 config 并重启 Xray；原配置无法启动时换回分流配置，停止卸载，不删除 WARP。
+3. 恢复原始 config 并重启代理服务；原配置无法启动时换回分流配置，停止卸载，不删除 WARP。
 4. 清理能识别的旧透明代理规则（可离线进行，不要求 WARP 此时连通）。
 5. 停用并移除健康检查，断开并停用 WARP，用 APT purge 移除 `cloudflare-warp`。
 6. 删除固定的 WARP 源/密钥、本地 WARP 注册/配置/日志目录、工具命令、工具版本及活动状态目录。
 
-**保留 Xray、共享依赖、卸载归档和系统 journal。** 不执行 autoremove，不重启服务器。旧 redsocks 可能被其他服务使用，不会全局结束或卸载；这也不是清除一切历史痕迹的功能。
+**保留 Xray / V2Ray、共享依赖、卸载归档和系统 journal。** 不执行 autoremove，不重启服务器。旧 redsocks 可能被其他服务使用，不会全局结束或卸载；这也不是清除一切历史痕迹的功能。
 
 没有可验证的备份、备份损坏、当前 config 有后续修改、另一个已跟踪配置仍依赖 WARP、遇到未知旧规则或共享密钥等情况，会停止并给出提示，不盲目覆盖或卸载。面板/多文件导出模式没有可自动恢复的单文件计划，需先在面板恢复配置，不能用此功能绕过面板。
 
@@ -158,7 +167,7 @@ APT purge 等后续步骤失败时，原始 config 可能已恢复，但管理�
 
 ## 使用边界
 
-- 仅处理通过 Xray 的流量，客户端原有连接参数通常不用改。
+- 仅处理通过 Xray / V2Ray 的流量，客户端原有连接参数通常不用改。
 - 默认覆盖常见 Google/YouTube 域名，不保证全部产品和地区域名；可自定义清单。
 - 匹配到的 UDP 会拒绝，不假设 WARP 本地 SOCKS 支持 UDP。浏览器通常可回退 TCP，需要 UDP 的应用可能失败。
 - 不关闭 IPv6，不添加黑洞路由；完整双栈能力需实际检测。

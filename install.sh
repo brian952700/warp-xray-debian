@@ -84,7 +84,7 @@ download_payload() {
 }
 
 publish_release() {
-    local target="$1" base="$2" admin_fd
+    local target="$1" base="$2" admin_fd previous
     exec {admin_fd}>>/run/warp-xray-admin.lock
     if ! flock -n "$admin_fd"; then
         message 31 '[失败] 另一个 warp-xray 操作正在修改配置，请稍后重试。' >&2
@@ -119,6 +119,15 @@ publish_release() {
         message 32 '[成功] SHA256 文件校验通过。'
     fi
 
+    if [[ -f /usr/local/bin/warp-xray && ! -L /usr/local/bin/warp-xray ]]; then
+        previous="$(sed -nE 's@^exec /usr/bin/python3 "/usr/local/lib/warp-xray/releases/([0-9a-f]{40})/warp-xray.py" .*@\1@p' /usr/local/bin/warp-xray)"
+        if [[ "$previous" =~ ^[0-9a-f]{40}$ && "$target" != */"$previous" ]]; then
+            task_wrapper="$(mktemp /usr/local/lib/warp-xray/.previous.XXXXXX)"
+            printf '%s\n' "$previous" > "$task_wrapper"
+            mv -fT -- "$task_wrapper" /usr/local/lib/warp-xray/previous-release
+            task_wrapper=''
+        fi
+    fi
     task_wrapper="$(mktemp /usr/local/bin/.warp-xray.XXXXXX)"
     printf '#!/usr/bin/env bash\nexec /usr/bin/python3 "%s/warp-xray.py" "$@"\n' "$target" > "$task_wrapper"
     chmod 700 "$task_wrapper"
@@ -128,8 +137,8 @@ publish_release() {
 }
 
 main() {
-    heading 'WARP + Xray · 安装管理工具'
-    message 90 'Debian 12 / 13+  |  官方 WARP  |  Xray Google 分流'
+    heading 'WARP · Google 分流管理'
+    message 90 'Debian 12 / 13+  |  官方 WARP  |  Xray / V2Ray'
     if [[ ${EUID} -ne 0 ]]; then
         message 31 '[失败] 请通过 sudo bash install.sh 或 root 运行。'
         exit 1
@@ -173,9 +182,9 @@ main() {
     message 32 '[成功] warp-xray 管理工具已安装。'
     printf '\n'
     message 36 '管理菜单：sudo warp-xray'
-    message 90 '其他命令：setup / status / prepare / apply / restore / uninstall'
+    message 90 '常用命令  setup / status / update-rules / restore / uninstall'
     if [[ "$action" == --download-only ]]; then
-        message 90 '本次仅更新管理工具，没有修改 Xray 或 WARP 配置。'
+        message 90 '管理工具已更新，未更改代理配置。更新清单请运行 warp-xray update-rules。'
         printf '\n'
         return
     fi

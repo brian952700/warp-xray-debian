@@ -159,7 +159,7 @@ class ConfigTests(unittest.TestCase):
         run.assert_called_once_with([str(binary), 'test', '-c', config], capture=True)
 
     def test_setup_decline_never_applies(self):
-        with patch('builtins.input', side_effect=['n', str(ROOT / 'config.json'), '', '2', 'n', 'n']), \
+        with patch('builtins.input', side_effect=[str(ROOT / 'config.json'), '', '2', 'n', 'n']), \
                 patch.object(wx, 'probe', return_value=(True, {}, '')), \
                 patch.object(wx, 'load', return_value=self.cfg), \
                 patch.object(wx, 'service_context', return_value='xray'), \
@@ -171,13 +171,15 @@ class ConfigTests(unittest.TestCase):
 
     def test_setup_existing_config_stops_before_insertion_prompt(self):
         cfg = wx.patch_config(self.cfg, wx.DOMAINS, 2)
-        with patch('builtins.input', side_effect=['n', str(ROOT / 'config.json'), '', 'n']) as ask, \
+        with patch('builtins.input', side_effect=[str(ROOT / 'config.json'), '', 'n']) as ask, \
+                patch.object(wx, 'service_context', return_value='xray') as context, \
                 patch.object(wx, 'probe', return_value=(True, {}, '')), \
                 patch.object(wx, 'load', return_value=cfg), \
                 patch.object(wx, 'prepare') as prepare, patch.object(wx, 'apply') as apply:
             wx.setup(None)
             prepare.assert_not_called()
             apply.assert_not_called()
+            context.assert_called_once()
             self.assertFalse(any('插入位置' in call.args[0] for call in ask.call_args_list))
 
     def test_prepare_existing_rules_refuses_before_backup(self):
@@ -229,7 +231,8 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(wx.ask_service(), 'xray.service')
 
     def test_menu_exit_never_changes_system(self):
-        with patch.object(wx.ui, 'ask', return_value='0'), patch.object(wx, 'setup') as setup, \
+        with patch.object(wx, 'local_units', return_value={}), \
+                patch.object(wx.ui, 'ask', return_value='0'), patch.object(wx, 'setup') as setup, \
                 patch.object(wx, 'uninstall') as uninstall, patch.object(wx, 'run') as run:
             wx.menu(None)
             setup.assert_not_called()

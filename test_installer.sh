@@ -104,3 +104,18 @@ cmp -- "$fixture_dir/legacy.service" "$legacy_unit"
 /usr/local/bin/warp-xray --help
 INSTALLER_FIXTURE_RELOAD=success /usr/local/bin/warp-xray update-health
 grep -Fx 'ExecStart=/usr/local/bin/warp-xray watchdog' "$legacy_unit"
+
+# Track the actual former release, including after an idempotent install.
+previous="$INSTALLER_FIXTURE_COMMIT"
+export INSTALLER_FIXTURE_COMMIT='3333333333333333333333333333333333333333'
+export INSTALLER_FIXTURE_MODE=normal
+bash install.sh --download-only
+INSTALLER_FIXTURE_MODE=cache bash install.sh --download-only
+grep -Fx "$previous" /usr/local/lib/warp-xray/previous-release
+/usr/local/bin/warp-xray prune | grep -F '没有可清理'
+
+if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+    tests="$(python3 -c 'import unittest; print(unittest.defaultTestLoader.discover(".").countTestCases())')"
+    printf '### Debian %s\n\nDiscovered %s Python tests. Installer integrity, migration and release retention checks passed.\n' \
+        "$(cat /etc/debian_version)" "$tests" >> "$GITHUB_STEP_SUMMARY"
+fi
