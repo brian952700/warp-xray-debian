@@ -1,15 +1,6 @@
 # WARP 官方客户端与 Xray / V2Ray 分流
 
-Debian 12、13 使用官方原生软件源。Debian 11 使用下述兼容方式。后续发行版需 Cloudflare 软件源提供对应的发行版代号。
-
-## Debian 11 兼容模式
-
-1. 运行一键安装命令或 `sudo warp-xray setup`。确认实际服务名和配置文件。Debian 11 的 V2Ray 4.x 支持 `-config`，V2Fly v5 支持 `run -c`。均要求传统 JSON 的 outbounds 数组。不要把包含 UUID 等凭据的配置发到公开仓库。
-2. 脚本会验证本机 40000 端口。已有 WARP 出口通过 HTTPS trace 校验后直接复用。外部代理只做健康监测。发现已有但不可用的 warp-cli 时先自行恢复，工具不会接管它。
-3. 没有代理时可确认创建 `warp-xray-bullseye` 容器。宿主机需要 systemd、可用的 `/dev/net/tun` 和本机 Docker。确认安装 docker.io 会启动 Docker 并启用开机启动，可能改变网桥和防火墙，请先评估现有网络。已有 Docker 时请自行确认其开机启动设置。
-4. 构建时拉取 debian:12-slim，仅在镜像内通过签名校验安装官方 cloudflare-warp。容器使用独立网桥、NET_ADMIN 和 TUN，不使用 host 网络或特权模式，不发布 TCP 端口。宿主机的 systemd 套接字仅监听 127.0.0.1:40000，通过私有 Unix 套接字接入容器。容器按 unless-stopped 策略启动，建议启用菜单 4 的健康检查。
-5. `warp-xray status` 可查看出口。若失败，检查 `docker logs --tail 40 warp-xray-bullseye` 和 `systemctl status warp-xray-bullseye.socket`。镜像构建需要 Docker Hub、Debian 和 Cloudflare 软件源可达。容器兼容模式不属于 Cloudflare 官方对 Debian 11 的支持范围。
-6. 容器注册保留在原容器内，直接删除容器会丢失注册。不要自行替换同名容器。完整卸载先恢复配置，核对容器归属后移除本工具创建的容器、转发单元和健康检查。保留 Docker、镜像和缓存，外部 WARP 服务与宿主机软件源也会保留。下文涉及宿主机 WARP 软件包和软件源的操作只适用于原生模式。
+适用于 Debian 12、13。后续发行版需 Cloudflare 软件源提供对应的发行版代号。Debian 11 不在自动安装范围。工具使用本地 SOCKS5 出口，无需额外常驻转发进程，不添加系统级透明代理规则。
 
 ## 推荐使用设置向导
 
@@ -24,7 +15,7 @@ Debian 12、13 使用官方原生软件源。Debian 11 使用下述兼容方式�
 - `warp-xray.sh`：启动入口，需和 `warp-xray.py` 放在同一目录。
 - `warp-xray.py`：主体，仅使用 Python 3 标准库。
 - 只处理通过本机代理内核的流量，不影响服务器其他程序的出站。
-- 自动应用要求 systemd 直接运行 Xray 或 V2Ray 4 / 5，并明确指定一个传统 JSON 文件。目录、JSONC、重复字段、jsonv5、非空 routing.settings.rules 不自动覆盖。
+- 自动应用要求 systemd 直接运行 Xray 或 V2Fly v5，并明确指定一个传统 JSON 文件。目录、JSONC、重复字段、jsonv5、非空 routing.settings.rules 不自动覆盖。
 - **有面板时，无论 Xray 进程如何启动，都应使用 export，由面板保存配置。** 不能仅因 prepare 能识别文件就绕过面板，否则面板可能覆盖修改。
 - 不安装或升级代理内核，不改变客户端连接信息，不重置 WARP 注册、许可，不自动换 IP，不修改 VPS 入站监听。
 - 配置备份含有现有密钥，只存放在 root 可访问的计划目录中，不要公开上传。
@@ -49,13 +40,13 @@ sudo bash warp-xray.sh install-warp
 sudo bash warp-xray.sh status
 ```
 
-以下说明针对原生安装。执行本命令代表接受 WARP 条款并允许切换到 proxy 模式、设置端口 40000；会影响原先使用 WARP 全局模式的其他服务。如果已安装客户端，则复用现有版本，不自动升级。首次安装使用 Cloudflare 官方 APT 源和签名校验。不能在官方源不支持当前代号时继续安装。
+本命令代表接受 WARP 条款并允许切换到 proxy 模式、设置端口 40000；会影响原先使用 WARP 全局模式的其他服务。如果已安装客户端，则复用现有版本，不自动升级。首次安装使用 Cloudflare 官方 APT 源和签名校验。不能在官方源不支持当前代号时继续安装。
 
 `status` 分别使用自动、IPv4 目标、IPv6 目标进行真实 SOCKS 请求。`warp=on`/`plus` 才视为健康。IPv4、IPv6 都请求 `https://one.one.one.one/cdn-cgi/trace`，使用 curl 的 `--connect-to` 分别固定目标地址为 `1.1.1.1`、`2606:4700:4700::1111`，保留原域名的 TLS/SNI 和证书校验。两项均校验出口 IP 地址族。固定地址可以避免专用探测域名解析失败。自动项成功表示该次代理请求可用，固定目标失败时应结合其他测试结果判断。VPS 入站双栈能力需单独测试。
 
 ## 3A. 生成单文件候选配置
 
-经典 V2Ray 使用 `v2ray -config 配置文件`。V2Fly v5 需以 `v2ray run -c 配置文件` 启动，保留已有嗅探设置。VMess 入站应能识别域名。若有现有路由，按提示补充插入位置。先保留 API 和拦截规则，再插入 Google 分流。脚本会拦住明显的无条件网络兜底，复杂规则仍需人工核对。
+V2Fly v5 需以 `v2ray run -c 配置文件` 启动，保留已有嗅探设置。VMess 入站应能识别域名。若有现有路由，按提示补充插入位置。先保留 API 和拦截规则，再插入 Google 分流。脚本会拦住明显的无条件网络兜底，复杂规则仍需人工核对。
 
 ```bash
 sudo bash warp-xray.sh prepare \
@@ -215,7 +206,7 @@ sudo warp-xray uninstall
 sudo warp-xray uninstall --plan /var/lib/warp-xray/plan-实际编号
 ```
 
-输入 UNINSTALL 确认后，先校验备份与实际服务、恢复原 config 并重启代理内核，再按安装模式移除组件。原生模式会清理健康检查、WARP 软件包、本地注册数据、软件源/密钥及工具。归档保留在 `/var/backups/warp-xray/时间编号/`，包括原始计划、卸载前 config 和阶段记录。原配置无法启动时尝试换回当前分流配置，不继续卸载。
+输入 UNINSTALL 确认后，先校验备份与实际服务、恢复原 config 并重启 Xray，成功后再清理健康检查、WARP 软件包、本地注册数据、软件源/密钥及工具。归档保留在 `/var/backups/warp-xray/时间编号/`，包括原始计划、卸载前 config 和阶段记录。原配置无法启动时尝试换回当前分流配置，不继续卸载。
 
 config 已有后续修改或缺少有效备份时拒绝覆盖；不会卸载 Xray，不自动清理共享依赖/redsocks，不删除系统 journal，不自动恢复旧透明代理。未知旧规则或其他依赖 WARP 的跟踪配置会阻止完整卸载。面板/多文件模式需在面板中自行恢复，不支持自动恢复导出的片段。
 

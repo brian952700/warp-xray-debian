@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""WARP official client + Xray / V2Ray routing. Debian 11+. Standard library only."""
+"""WARP official client + Xray / V2Ray routing. Debian 12+. Standard library only."""
 import argparse
 from contextlib import contextmanager
 import copy
@@ -225,25 +225,13 @@ def apt(args):
     return result
 
 
-def debian_version(data):
-    version = data.get('VERSION_ID', '').strip('"')
-    if data.get('ID', '').strip('"') != 'debian' or not re.fullmatch(r'[0-9]+(?:\.[0-9]+)?', version):
-        raise ValueError('无法识别 Debian 版本。')
-    major = int(version.split('.')[0])
-    if major < 11:
-        raise ValueError('仅面向 Debian 11 及以上。')
-    if major == 11 and data.get('VERSION_CODENAME', 'bullseye').strip('"') != 'bullseye':
-        raise ValueError('Debian 11 的系统代号与版本不符，请核对 /etc/os-release。')
-    return major
-
-
 def root():
-    global DEBIAN
     if os.geteuid() != 0:
         raise ValueError('请使用 sudo/root 运行。')
     data = dict(line.split('=', 1) for line in Path('/etc/os-release').read_text().splitlines()
                 if '=' in line)
-    DEBIAN = debian_version(data)
+    if data.get('ID', '').strip('"') != 'debian' or int(data['VERSION_ID'].strip('"').split('.')[0]) < 12:
+        raise ValueError('仅面向 Debian 12+；未来版本还需官方软件源支持。')
     os.umask(0o077)
     BASE.mkdir(mode=0o700, parents=True, exist_ok=True)
 
@@ -340,26 +328,20 @@ def is_v2ray(binary):
     return Path(binary).name.lower() == 'v2ray'
 
 
-class V2Ray4(str):
-    """Executable path from a verified classic V2Ray -config command line."""
-
-
 def check_service_config(binary, args, cwd, config):
     v2ray = is_v2ray(binary)
     if not v2ray and 'xray' not in binary.name.lower():
         raise ValueError('服务主进程不是 Xray 或 V2Ray。面板请使用 export，不要直接覆盖生成的配置。')
     configs = []
-    classic = v2ray and args[1:2] != ['run']
     if v2ray:
-        allowed = ('-config', '--config', '-format', '--format')
-        if not classic:
-            allowed += ('-c', '--c')
+        if args[1:2] != ['run']:
+            raise ValueError('V2Ray 自动配置要求 V2Fly v5 的 run 子命令和传统单文件 JSON。')
         # Go flag parsing stops at the first positional argument. Check the
         # complete argv before trusting any file option later in the command.
-        options = iter(args[1:] if classic else args[2:])
+        options = iter(args[2:])
         for arg in options:
             flag, separator, value = arg.partition('=')
-            if flag not in allowed:
+            if flag not in ('-c', '--c', '-config', '--config', '-format', '--format'):
                 raise ValueError('V2Ray 自动配置要求显式单文件参数，不支持目录或额外启动参数。')
             value = value if separator else next(options, '')
             if not value or value.startswith('-'):
@@ -382,7 +364,7 @@ def check_service_config(binary, args, cwd, config):
         return str(resolved[0])
     if config is None or resolved != [Path(config).resolve()]:
         raise ValueError('实际进程不是仅加载指定的单个配置文件；请使用 export，或核对 systemctl cat。')
-    return V2Ray4(binary) if classic else str(binary)
+    return str(binary)
 
 
 def service_properties(service, *names):
@@ -452,10 +434,7 @@ def process_config(pid, config=None):
 def validate(binary, path):
     # Keep output on terminal; never publish full configs or private keys in reports.
     ui.message('info', '正在校验代理配置…')
-    if isinstance(binary, V2Ray4):
-        command = ['-test', '-config']
-    else:
-        command = ['test', '-c'] if is_v2ray(binary) else ['run', '-test', '-config']
+    command = ['test', '-c'] if is_v2ray(binary) else ['run', '-test', '-config']
     run([binary, *command, path], capture=True)
     ui.message('ok', '代理配置校验通过。')
 
@@ -495,195 +474,9 @@ def probe(family=None, *, timeout=18, url=None):
     return True, fields, ''
 
 
-# Compatibility backend. Never install Bookworm packages on the Bullseye host.
-DEBIAN = None
-BOX = Path('/var/lib/warp-xray-bullseye')
-BOX_NAME = 'warp-xray-bullseye'
-BOX_LABEL = 'io.warp-xray.owner'
-BRIDGE = Path('/etc/systemd/system/warp-xray-bullseye.socket')
-DOCKERFILE = r"""FROM debian:12-slim
-RUN set -eu; export DEBIAN_FRONTEND=noninteractive; \
-    apt-get update; apt-get install -y --no-install-recommends ca-certificates curl gpg dbus systemd; \
-    curl -q -fsS --retry 3 https://pkg.cloudflareclient.com/pubkey.gpg -o /tmp/cf.asc; \
-    gpg --batch --dearmor -o /usr/share/keyrings/warp.gpg /tmp/cf.asc; \
-    echo 'deb [signed-by=/usr/share/keyrings/warp.gpg] https://pkg.cloudflareclient.com/ bookworm main' > /etc/apt/sources.list.d/warp.list; \
-    apt-get update -o APT::Update::Error-Mode=any; \
-    apt-get install -y --no-install-recommends cloudflare-warp; \
-    command -v warp-svc; command -v warp-cli; command -v systemd-socket-activate; \
-    test -x /lib/systemd/systemd-socket-proxyd; \
-    rm -rf /var/lib/apt/lists/* /tmp/cf.asc
-COPY start.sh /start.sh
-CMD ["/bin/bash","/start.sh"]
-"""
-BOX_START = r"""set -eu
-mkdir -p /run/dbus
-rm -f /run/dbus/pid /run/dbus/system_bus_socket /bridge/warp.sock
-dbus-daemon --system --fork
-systemd-socket-activate -l /bridge/warp.sock /lib/systemd/systemd-socket-proxyd 127.0.0.1:40000 &
-warp-svc &
-wait -n
-exit 1
-"""
-
-
-def boxed():
-    return (BOX / 'owner.json').is_file()
-
-
-def external():
-    return (DEBIAN == 11 or (BASE / 'external-warp').exists()) and not boxed()
-
-
-def docker(*args, **options):
-    if os.environ.get('DOCKER_CONTEXT') or os.environ.get('DOCKER_TLS_VERIFY'):
-        raise ValueError('容器模式仅支持本机 Docker。请检查 DOCKER_CONTEXT 和 DOCKER_TLS_VERIFY。')
-    return run(['docker', '--host=unix:///var/run/docker.sock', *args], **options)
-
-
-def bridge_units():
-    return {
-        BRIDGE: '[Unit]\nDescription=WARP local SOCKS bridge\n[Socket]\n'
-                'ListenStream=127.0.0.1:40000\n[Install]\nWantedBy=sockets.target\n',
-        BRIDGE.with_suffix('.service'):
-            '[Unit]\nDescription=WARP isolated client bridge\n[Service]\n'
-            f'ExecStart=/lib/systemd/systemd-socket-proxyd {BOX}/bridge/warp.sock\n'
-            'NoNewPrivileges=yes\nPrivateTmp=yes\n',
-    }
-
-
-def check_bridge(*, new=False):
-    if BOX.is_symlink() or BOX.absolute() != BOX.resolve() or (BOX / 'bridge').is_symlink():
-        raise ValueError('容器目录路径异常，停止操作。')
-    if new and BOX.exists():
-        raise ValueError('发现未识别的容器目录，请先核对 ' + str(BOX))
-    for path, content in bridge_units().items():
-        if path.is_symlink() or (path.exists() and (new or path.read_text() != content)):
-            raise ValueError('存在同名或已修改的转发单元，停止操作。' + str(path))
-
-
-def box_id(*, optional=False):
-    check_bridge()
-    owner = load(BOX / 'owner.json')
-    token = owner.get('label', '')
-    if not re.fullmatch('[0-9a-f]{32}', token):
-        raise ValueError('容器归属记录异常。')
-    result = docker('container', 'ls', '-aq', '--no-trunc', '--filter', 'name=^/' + BOX_NAME + '$',
-                    capture=True, timeout=5)
-    cid = result.stdout.strip()
-    if not cid and optional:
-        return None
-    if not re.fullmatch('[0-9a-f]{64}', cid) or owner.get('id', cid) != cid:
-        raise ValueError('找不到原有 WARP 容器或容器 ID 已变化。')
-    meta, = json.loads(docker('container', 'inspect', cid, capture=True, timeout=5).stdout)
-    if ((meta['Config']['Labels'] or {}).get(BOX_LABEL) != token or meta['Image'] != owner['image']
-            or meta['HostConfig']['NetworkMode'] != 'bridge' or meta['HostConfig']['PortBindings']):
-        raise ValueError('容器标记、镜像或网络设置不符，拒绝接管。')
-    return cid
-
-
-def build_image():
-    with tempfile.TemporaryDirectory(prefix='.build-', dir=BASE) as tmp:
-        dest = Path(tmp)
-        (dest / 'Dockerfile').write_text(DOCKERFILE)
-        (dest / 'start.sh').write_text(BOX_START)
-        docker('build', '--pull', '--iidfile', str(dest / 'iid'), tmp, timeout=None)
-        image = (dest / 'iid').read_text().strip()
-        if not re.fullmatch('sha256:[a-f0-9]{64}', image):
-            raise ValueError('Docker 未返回有效的镜像编号。')
-        return image
-
-
-def start_box(plan=None):
-    import socket
-    import secrets
-    if not boxed():
-        check_bridge(new=True)
-        if not Path('/dev/net/tun').is_char_device() or not os.access('/lib/systemd/systemd-socket-proxyd', os.X_OK):
-            raise ValueError('兼容模式需要 /dev/net/tun 和 systemd-socket-proxyd。请检查 VPS 的 TUN 支持。')
-        with socket.socket() as sock:
-            sock.bind(('127.0.0.1', 40000))
-        if not shutil.which('docker'):
-            if not ui.confirm('安装并启用 Debian 的 docker.io？',
-                              hint='Docker 会启动后台服务并管理网桥和防火墙。拒绝则退出，不修改代理配置。'):
-                raise ValueError('已取消。可自行准备本机 Docker 或已有 WARP SOCKS5 后重试。')
-            apt(['update'])
-            apt(['install', '-y', '--no-install-recommends', 'docker.io'])
-            run(['systemctl', 'enable', '--now', 'docker.service'])
-        docker('info', '--format', '{{.ServerVersion}}', timeout=12)
-        if docker('container', 'ls', '-aq', '--filter', 'name=^/' + BOX_NAME + '$', capture=True).stdout.strip():
-            raise ValueError('已有同名容器，拒绝覆盖。')
-        ui.message('info', '正在从 Debian 12 官方基础镜像和 Cloudflare 官方源构建 WARP…')
-        image = build_image()
-        BOX.mkdir(mode=0o700)
-        (BOX / 'bridge').mkdir(mode=0o700)
-        owner = {'label': secrets.token_hex(16), 'image': image, 'plan': plan.name if plan else None}
-        save(BOX / 'owner.json', owner)
-        docker('create', '--name', BOX_NAME, '--label', BOX_LABEL + '=' + owner['label'],
-               '--network=bridge', '--init', '--restart=unless-stopped', '--device=/dev/net/tun',
-               '--cap-add=NET_ADMIN', '--sysctl=net.ipv6.conf.all.disable_ipv6=0',
-               '--log-opt=max-size=5m', '--log-opt=max-file=2',
-               '--mount', f'type=bind,src={BOX}/bridge,dst=/bridge', image, capture=True)
-        owner['id'] = box_id()
-        write_health_file(BOX / 'owner.json', json.dumps(owner))
-    cid = box_id()
-    docker('start', cid, capture=True, timeout=30)
-    for path, content in bridge_units().items():
-        if not path.exists():
-            write_health_file(path, content)
-    run(['systemctl', 'daemon-reload'])
-    run(['systemctl', 'enable', '--now', BRIDGE.name])
-    if run(['systemctl', 'is-enabled', '--quiet', 'docker.service'], check=False).returncode:
-        ui.message('warn', 'Docker 未设置为开机启动，请核对重启后的容器可用性。')
-
-
-def remove_box():
-    cid = box_id(optional=True)
-    for path in bridge_units():
-        if path.is_file():
-            command = ['disable', '--now'] if path == BRIDGE else ['stop']
-            run(['systemctl', *command, path.name])
-            path.unlink()
-    run(['systemctl', 'daemon-reload'])
-    if cid:
-        docker('stop', '--time=10', cid, timeout=25)
-        docker('rm', '-v', cid)
-    sock = BOX / 'bridge' / 'warp.sock'
-    if sock.is_socket():
-        sock.unlink()
-    if (BOX / 'bridge').is_dir():
-        (BOX / 'bridge').rmdir()
-    (BOX / 'owner.json').unlink()
-    BOX.rmdir()
-
-
-def warp_command():
-    if boxed():
-        return ['docker', '--host=unix:///var/run/docker.sock', 'exec', box_id(), 'warp-cli', '--accept-tos']
-    return ['warp-cli', '--accept-tos']
-
-
-def install_compat(plan=None):
-    if not boxed() and probe(timeout=6)[0]:
-        (BASE / 'external-warp').touch()
-        ui.message('ok', '复用已验证的 WARP 代理。保留其服务、注册与软件包。')
-        return
-    if external() and ((BASE / 'external-warp').exists() or shutil.which('warp-cli')):
-        raise ValueError('现有 WARP 出口不可用，请先恢复本机 127.0.0.1:40000，不会改动已有安装。')
-    if not boxed() and not ui.confirm('在本机 Docker 中构建并启动官方 WARP 客户端？',
-            hint='实验性兼容模式。容器使用 Debian 12、TUN 和 NET_ADMIN，仅向本机提供代理。选择 y 表示接受 Cloudflare 条款。'):
-        raise ValueError('已取消兼容模式，代理配置未修改。')
-    start_box(plan)
-    if not probe(timeout=4)[0]:
-        for attempt in range(15):
-            if run(warp_command() + ['status'], check=False, capture=True, timeout=5).returncode == 0:
-                break
-            time.sleep(1)
-        configure_proxy()
-
-
 def warp(args, *, timeout=90):
     # Avoid several bare "Success" lines; failures are printed with diagnostics.
-    run(warp_command() + args, capture=True, timeout=timeout)
+    run(['warp-cli', '--accept-tos'] + args, capture=True, timeout=timeout)
 
 
 def package_installed(name):
@@ -693,7 +486,7 @@ def package_installed(name):
 
 
 def ensure_warp_registration():
-    command = warp_command() + ['registration', 'show']
+    command = ['warp-cli', '--accept-tos', 'registration', 'show']
     for attempt in range(3):
         try:
             result = run(command, check=False, capture=True, timeout=5)
@@ -715,8 +508,6 @@ def ensure_warp_registration():
 
 
 def install_warp(_):
-    if external() or boxed():
-        return install_compat()
     installed = package_installed('cloudflare-warp')
     cli_present = shutil.which('warp-cli')
     if installed and not cli_present:
@@ -756,12 +547,8 @@ def install_warp(_):
     # completing package configuration. Ask APT to finish; do not upgrade it.
     if not installed:
         apt(['install', '--no-upgrade', '-y', 'cloudflare-warp'])
+    ui.section('配置 WARP 本地代理', '保留现有注册；代理地址 127.0.0.1:40000。')
     run(['systemctl', 'enable', '--now', 'warp-svc.service'], timeout=30)
-    configure_proxy()
-
-
-def configure_proxy():
-    ui.section('配置 WARP 本地代理', '保留现有注册，代理地址 127.0.0.1:40000。')
     ensure_warp_registration()
     warp(['mode', 'proxy'], timeout=10)
     warp(['proxy', 'port', '40000'], timeout=10)
@@ -773,8 +560,7 @@ def configure_proxy():
             ui.message('ok', 'WARP SOCKS5 实际请求成功。')
             return
         time.sleep(max(0, min(2, deadline - time.monotonic())))
-    log = 'docker logs --tail 40 ' + BOX_NAME if boxed() else 'journalctl -u warp-svc'
-    raise ValueError('WARP 未通过连通性检查，未修改代理配置。请查看 ' + log)
+    raise ValueError('WARP 未通过连通性检查。未修改代理配置，请查看 journalctl -u warp-svc。')
 
 
 def domains_for(args):
@@ -949,8 +735,6 @@ def apply(args):
     validate_config_bytes(binary, plan, candidate)
     if not probe()[0]:
         raise ValueError('WARP 实际请求失败，拒绝应用。请检查 warp-xray status 或运行 warp-xray install-warp。')
-    if external():
-        (BASE / 'external-warp').touch()
     switch_config(m, original, candidate, '新配置启动失败')
     (plan / 'applied').write_text('applied\n')
     ui.message('ok', '新配置已应用，代理服务已启动。')
@@ -1172,10 +956,7 @@ def preflight_uninstall(plan, m):
         path = Path(other['config'])
         if path.resolve() != Path(m['config']).resolve() and path.exists() and managed_present(load(path)):
             raise ValueError('另一个配置仍在使用 WARP 分流，请先 restore：' + str(path))
-    compat = boxed() or external()
-    if boxed():
-        box_id(optional=True)
-    for path in [BASE, INSTALL_ROOT] + ([] if compat else WARP_DIRS):
+    for path in [BASE, INSTALL_ROOT, *WARP_DIRS]:
         if path.exists() or path.is_symlink():
             if path.is_symlink() or path.resolve() != path.absolute():
                 raise ValueError('安装/数据目录含符号链接，拒绝自动递归删除：' + str(path))
@@ -1184,12 +965,11 @@ def preflight_uninstall(plan, m):
             raise ValueError('健康检查单元内容不符，拒绝删除：' + str(path))
     if WRAPPER.exists() and '/warp-xray.py' not in WRAPPER.read_text():
         raise ValueError('warp-xray 命令不属于本工具，拒绝删除。')
-    if not compat and WARP_REPO.exists():
+    if WARP_REPO.exists():
         lines = [s.strip() for s in WARP_REPO.read_text().splitlines() if s.strip() and not s.lstrip().startswith('#')]
         if any('https://pkg.cloudflareclient.com/' not in s for s in lines):
             raise ValueError('Cloudflare 源文件含其他内容，拒绝自动删除。')
-    if not compat:
-        check_shared_key()
+    check_shared_key()
     old = Path('/usr/local/bin/warp-google')
     oldunit = Path('/etc/systemd/system/warp-google.service')
     chain = (run(['iptables', '-w', '5', '-t', 'nat', '-S', 'WARP_GOOGLE'],
@@ -1235,11 +1015,6 @@ def remove_uninstall_components():
     for path in HEALTH_UNITS:
         path.unlink(missing_ok=True)
     run(['systemctl', 'daemon-reload'])
-    if boxed():
-        remove_box()
-        return
-    if external():
-        return
     if shutil.which('warp-cli'):
         run(['warp-cli', '--accept-tos', 'disconnect'], check=False)
     state = run(['systemctl', 'show', 'warp-svc.service', '-p', 'LoadState', '--value'], capture=True)
@@ -1268,7 +1043,7 @@ def finish_uninstall(archive):
     record['stage'] = 'complete'
     save(archive / 'uninstall.json', record)
     ui.section('卸载完成')
-    ui.message('ok', '已恢复原配置并移除本工具管理的组件。')
+    ui.message('ok', '原始 config 已恢复，WARP、健康检查与管理工具已移除。')
     ui.detail('保留的原始配置及卸载前备份', archive)
     ui.message('info', '代理内核与共享依赖仍然保留，旧透明代理不会重新启用。')
 
@@ -1278,12 +1053,7 @@ def uninstall(args):
     plan, m = select_uninstall_plan(args.plan)
     ui.detail('将恢复的配置文件', m['config'])
     ui.detail('原始备份', plan / 'original.json')
-    if boxed():
-        ui.message('warn', '将移除专属 WARP 容器及其注册数据、本地转发、健康检查和工具。保留 Docker 和镜像缓存。')
-    elif external():
-        ui.message('info', '保留外部 WARP 代理、注册和软件源，仅移除本工具及健康检查。')
-    else:
-        ui.message('warn', '将移除 WARP（含本地注册数据）、健康检查、源/密钥和本工具。')
+    ui.message('warn', '将移除 WARP（含本地注册数据）、健康检查、源/密钥和本工具。')
     ui.message('warn', '这台服务器上其他使用 WARP 的程序也会受影响。')
     if ui.ask('输入 UNINSTALL 确认完整卸载', hint='直接回车或输入其他内容取消。') != 'UNINSTALL':
         ui.message('info', '已取消，未修改配置。')
@@ -1303,8 +1073,7 @@ def execute_uninstall(plan, m):
     archive.mkdir(mode=0o700, parents=True)
     shutil.copytree(BASE, archive / 'state', symlinks=True)
     shutil.copy2(m['config'], archive / 'config-before-uninstall.json')
-    extras = list(bridge_units()) if boxed() else [] if external() else [WARP_REPO, WARP_KEY]
-    for path in [*HEALTH_UNITS, *extras]:
+    for path in [*HEALTH_UNITS, WARP_REPO, WARP_KEY]:
         if path.exists():
             shutil.copy2(path, archive / path.name)
     save(archive / 'uninstall.json', {'config': m['config'], 'service': m['service'],
@@ -1312,12 +1081,12 @@ def execute_uninstall(plan, m):
     ui.section('01 · 恢复代理原配置')
     restore_for_uninstall(plan, m)
     # An offline WARP must not prevent removing legacy rules during uninstall.
-    if not (boxed() or external()) and Path('/usr/local/bin/warp-google').exists():
+    if Path('/usr/local/bin/warp-google').exists():
         extra = cleanup(argparse.Namespace(plan=str(plan)), restoring=True)
         shutil.copytree(extra, archive / 'state' / plan.name / extra.name, symlinks=True)
     save(archive / 'uninstall.json', {'config': m['config'], 'service': m['service'],
                                     'plan': str(plan), 'stage': 'config-restored'})
-    ui.section('02 · 移除本工具管理的组件')
+    ui.section('02 · 移除 WARP 与健康检查')
     remove_uninstall_components()
     save(archive / 'uninstall.json', {'config': m['config'], 'service': m['service'],
                                     'plan': str(plan), 'stage': 'package-removed'})
@@ -1430,9 +1199,6 @@ def check_warp_health(statepath):
         ui.message('info', '备用地址确认 WARP 可用。')
         return healthy()
     persist()
-    if external():
-        ui.message('warn', '外部 WARP 代理不可用。仅监测，不接管其服务。')
-        return
     with mutation_lock():
         if not recovery_enabled():
             return
@@ -1449,15 +1215,11 @@ def check_warp_health(statepath):
         if restart_delay(state, now):
             ui.message('warn', '重连失败，服务重启仍在冷却。将按退避时间重试连接。')
             return persist()
-        ui.message('warn', '重连失败，正在重启 WARP。')
+        ui.message('warn', '重连失败，正在重启 warp-svc。')
         # Even a timed-out systemctl can have dispatched a job.
         state.update(last_restart=now, action='重启服务')
         persist()
-        if boxed():
-            docker('restart', '--time=5', box_id(), timeout=15)
-            run(['systemctl', 'start', BRIDGE.name], timeout=5)
-        else:
-            run(['systemctl', 'restart', 'warp-svc.service'], timeout=20)
+        run(['systemctl', 'restart', 'warp-svc.service'], timeout=20)
         if recover_warp(connect_seconds=12):
             return healthy()
         ui.message('warn', '重启后代理仍不可用，将继续检测。')
@@ -1509,8 +1271,6 @@ def enable_health(_):
     for path in HEALTH_UNITS:
         if (path.exists() or path.is_symlink()) and not owns_health_unit(path):
             raise ValueError('健康检查单元内容不符：' + str(path))
-    if external() and not probe()[0]:
-        raise ValueError('启用监测前请先确认现有 WARP 代理可用。')
     command = HEALTH_EXEC
     if not WRAPPER.is_file():
         # Direct use of the standalone Python script is supported.
@@ -1530,14 +1290,11 @@ def enable_health(_):
     run(['systemctl', 'daemon-reload'])
     run(['systemctl', 'enable', '--now', 'warp-xray-health.timer'])
     ui.message('ok', '健康检查已启用。')
-    ui.text('外部代理仅监测，不执行重连或重启。' if external() else
-            '约每分钟检查，连续 3 次失败后复核并重连。服务重启至少间隔 15 分钟。', 'muted')
+    ui.text('约每分钟检查，连续 3 次失败后复核并重连。服务重启至少间隔 15 分钟。', 'muted')
 
 
 def local_units(timeout=4):
     names = ['warp-svc.service', 'warp-xray-health.timer', 'xray*.service', 'v2ray*.service']
-    if boxed():
-        names[0] = BRIDGE.name
     # Include nonstandard unit names previously configured through this tool.
     for manifest in BASE.glob('plan-*/manifest.json'):
         try:
@@ -1584,19 +1341,16 @@ def unit_text(units, name):
 
 
 def overview(units):
-    names = [BRIDGE.name if boxed() else 'warp-svc.service', 'warp-xray-health.timer']
+    names = ['warp-svc.service', 'warp-xray-health.timer']
     names += [n for n in units if n not in names and units[n].get('LoadState') == 'loaded']
     lines = []
     for name in names:
-        if name == 'warp-svc.service' and external():
-            lines.append(ui.formatted('WARP 兼容模式    外部代理仅监测', 'muted'))
-            continue
-        label = {BRIDGE.name: '本机转发 ', 'warp-svc.service': 'WARP 服务', 'warp-xray-health.timer': '健康检查 ',
+        label = {'warp-svc.service': 'WARP 服务', 'warp-xray-health.timer': '健康检查 ',
                  'v2ray.service': 'V2Ray    ', 'xray.service': 'Xray     '}.get(
             name, name.removesuffix('.service'))
         state = unit_text(units, name)
         extra = ''
-        if name in (BRIDGE.name, 'warp-svc.service', 'warp-xray-health.timer'):
+        if name in ('warp-svc.service', 'warp-xray-health.timer'):
             enabled = units.get(name, {}).get('UnitFileState')
             if enabled in ('enabled', 'disabled'):
                 extra = '    开机自启' + ('已开启' if enabled == 'enabled' else '已关闭')
@@ -1647,14 +1401,12 @@ def show_routing(units):
 
 
 def client_status():
-    if external():
-        return True, 'Debian 11 兼容模式，请以真实出口检测为准。'
-    if not boxed() and not shutil.which('warp-cli'):
+    if not shutil.which('warp-cli'):
         return False, '找不到 warp-cli，请检查 WARP 安装。'
     try:
-        result = run(warp_command() + ['status'], check=False, capture=True, timeout=5)
+        result = run(['warp-cli', '--accept-tos', 'status'], check=False, capture=True, timeout=5)
         return result.returncode == 0, result.stdout.strip() or result.stderr.strip() or '未返回状态'
-    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+    except (OSError, subprocess.SubprocessError) as exc:
         return False, str(exc)
 
 
@@ -1738,18 +1490,13 @@ def choose_target():
                 service, config = options[int(selected) - 1]
                 break
             ui.message('warn', '请输入列表中的编号。')
-    elif DEBIAN == 11:
-        paths = ['/usr/local/etc/v2ray/config.json', '/etc/v2ray/config.json']
-        existing = [p for p in paths if Path(p).is_file()]
-        if existing or not Path(config).is_file():
-            service, config = 'v2ray.service', (existing or paths)[0]
     config, cfg = ask_config(config)
     if not choices and '/v2ray/' in str(config):
         service = 'v2ray.service'
     service = ask_service(service)
     binary = service_context(service, config)
     if is_v2ray(binary) and 'router' in cfg:
-        raise ValueError('仅支持 V2Ray 传统单文件 JSON。')
+        raise ValueError('仅支持 V2Fly v5 的传统单文件 JSON。')
     return config, cfg, service, binary
 
 
@@ -1757,8 +1504,6 @@ def setup_warp(plan):
     m = load(plan / 'manifest.json')
     verified_bytes(m['config'], m['original_sha256'], '配置已变更，请重新运行 setup。')
     service_context(m['service'], m['config'])
-    if boxed() or external():
-        return install_compat(plan)
     pristine = (not package_installed('cloudflare-warp') and not shutil.which('warp-cli')
                 and not any(p.exists() or p.is_symlink() for p in
                             [WARP_KEY, WARP_REPO, *WARP_DIRS, *HEALTH_UNITS]))
@@ -1778,18 +1523,6 @@ def cleanup_setup(args):
     plan = Path(args.plan).resolve(strict=True)
     if plan.parent != BASE.resolve() or not plan.name.startswith('plan-'):
         raise ValueError('请选择本工具的安装计划。')
-    if external():
-        raise ValueError('外部代理由原服务管理，本工具不会卸载。')
-    if boxed():
-        if ui.ask('只清理中断的专属 WARP 容器和转发单元，输入 CLEANUP 确认') != 'CLEANUP':
-            return
-        with mutation_lock():
-            plan, m = checked_uninstall_plan(plan)
-            if (digest(m['config']) != m['original_sha256'] or any(BASE.glob('plan-*/applied'))
-                    or any(p.exists() for p in HEALTH_UNITS) or load(BOX / 'owner.json').get('plan') != plan.name):
-                raise ValueError('配置、安装计划或健康检查状态不符，停止清理。')
-            remove_box()
-        return
     ui.message('warn', '仅限中断的新装。将移除本次新增的 WARP 软件包和源文件。请确认没有其他程序使用。')
     if ui.ask('输入 CLEANUP 确认清理，回车取消') != 'CLEANUP':
         return
@@ -1815,10 +1548,8 @@ def cleanup_setup(args):
 
 
 def setup(_):
-    ui.section('Google 分流 · 设置向导', '单文件 JSON   /   Xray 或 V2Ray 4、5')
+    ui.section('Google 分流 · 设置向导', '单文件 JSON   /   Xray 或 V2Fly v5')
     ui.section('01  核对配置和服务', '面板或多文件配置请使用 warp-xray export。')
-    if DEBIAN == 11:
-        ui.message('warn', 'Debian 11 已结束常规支持。优先复用现有 WARP，首次部署可选择 Debian 12 容器。')
     config, cfg, service, binary = choose_target()
     label, domains, position = inspect_rules(cfg)
     if managed_present(cfg):
@@ -1850,16 +1581,13 @@ def setup(_):
         return
     ui.section('04  准备 WARP 并应用分流')
     try:
-        if external() or boxed():
-            mutate(setup_warp, plan)
-        elif ui.confirm('安装 / 复用官方 WARP，并设置本地代理？',
+        if ui.confirm('安装 / 复用官方 WARP，并设置本地代理？',
                       hint='选择 y 表示接受 Cloudflare 条款。选择 n 仅使用已就绪的本地代理。'):
             mutate(setup_warp, plan)
         mutate(apply, argparse.Namespace(plan=str(plan)))
     except (Exception, KeyboardInterrupt):
         receipt = plan / 'warp-setup.json'
-        if ((receipt.is_file() and load(receipt).get('kind') == 'new')
-                or (boxed() and load(BOX / 'owner.json').get('plan') == plan.name)) and not (plan / 'applied').exists():
+        if receipt.is_file() and load(receipt).get('kind') == 'new' and not (plan / 'applied').exists():
             ui.message('warn', '若放弃本次新装，可单独清理本次新增的 WARP。')
             ui.command('warp-xray cleanup-setup --plan ' + str(plan))
         raise
@@ -1867,8 +1595,7 @@ def setup(_):
     if Path('/usr/local/bin/warp-google').exists():
         if ui.confirm('备份并清理已识别的旧透明代理？', hint='适用于最初的 warp-g.sh。'):
             mutate(cleanup, argparse.Namespace(plan=str(plan)))
-    question = '启用健康检查（外部代理仅监测）？' if external() else '启用健康检查与有限自动恢复？'
-    if ui.confirm(question, hint='检测结果可在菜单 2 查看。'):
+    if ui.confirm('启用健康检查与有限自动恢复？', hint='约每分钟检查。连续 3 次失败后复核重连，服务重启至少间隔 15 分钟。'):
         mutate(enable_health, None)
     ui.section('配置完成')
     ui.message('ok', '代理分流配置已应用。请用客户端测试 Google 和其他网站。')
@@ -1938,7 +1665,7 @@ def prune(_):
 
 def menu(_):
     while True:
-        header = ui.section_text('WARP · Google 分流管理', 'Debian 11 / 12 / 13+    Xray / V2Ray')
+        header = ui.section_text('WARP · Google 分流管理', 'Debian 12 / 13+    Xray / V2Ray')
         summary = overview(local_units(timeout=1))
         options = ('1   安装 / 配置分流', '2   查看状态与出口', '3   更新 Google 分流规则', '',
                    '4   开启 / 更新健康检查', '5   暂停健康检查', '',

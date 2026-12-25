@@ -138,18 +138,15 @@ publish_release() {
 
 main() {
     heading 'WARP · Google 分流管理'
-    message 90 'Debian 11 / 12 / 13+  |  官方 WARP  |  Xray / V2Ray'
+    message 90 'Debian 12 / 13+  |  官方 WARP  |  Xray / V2Ray'
     if [[ ${EUID} -ne 0 ]]; then
         message 31 '[失败] 请通过 sudo bash install.sh 或 root 运行。'
         exit 1
     fi
     . /etc/os-release
-    if [[ "${ID:-}" != debian || ! "${VERSION_ID:-}" =~ ^[0-9]+(\.[0-9]+)?$ || ${VERSION_ID%%.*} -lt 11 ]]; then
-        message 31 '[失败] 仅适用于 Debian 11 及以上。'
+    if [[ "${ID:-}" != debian || ! "${VERSION_ID:-}" =~ ^[0-9]+(\.[0-9]+)?$ || ${VERSION_ID%%.*} -lt 12 ]]; then
+        message 31 '[失败] 仅适用于 Debian 12+，未来版本需官方软件源支持。'
         exit 1
-    fi
-    if [[ ${VERSION_ID%%.*} == 11 ]]; then
-        message 33 '[注意] Debian 11 兼容模式。可复用已有 WARP 或选用 Docker，宿主机不添加跨版本软件源。'
     fi
     local action="${1:-setup}"
     if [[ "$action" != setup && "$action" != --download-only ]]; then
