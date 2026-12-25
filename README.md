@@ -1,12 +1,21 @@
 # WARP · Xray / V2Ray Google 分流
 
-在 Debian 12、13 服务器上使用 Cloudflare 官方 WARP 客户端。由现有 Xray 或 V2Fly v5 按域名分流。支持 VMess 入站，无需额外常驻管理进程。更高版本需官方软件源支持，暂不支持 Debian 11。
+由现有 Xray 或 V2Ray 4 / 5 按域名分流，支持 VMess 入站。Debian 12、13 使用官方原生客户端。Debian 11 提供实验性兼容模式。更新的系统需要 Cloudflare 提供对应的软件源。
 
 ```text
 客户端 → Xray / V2Ray ┬─ 命中 Google TCP → 本机 WARP SOCKS5
                       ├─ 命中 Google UDP → 拒绝
                       └─ 其他流量 → 原有路由
 ```
+
+## Debian 11 + V2Ray
+
+使用下方一键安装命令。向导先核对服务、单文件 JSON 和候选配置，验证 WARP 出口通过后才切换配置。
+
+- 已有本机 `127.0.0.1:40000` WARP SOCKS5 时直接复用。健康检查仅监测，卸载时保留外部代理。
+- 没有可用出口时，可在向导中同意构建 Debian 12 容器。容器使用 Cloudflare 官方软件包，需要本机 Docker、systemd、TUN、AMD64 或 ARM64。缺少 Docker 时会另行询问是否安装 Debian 的 docker.io。Docker 会管理宿主机网桥和防火墙，并带来额外资源开销。
+- V2Ray 保持在宿主机。支持经典 `v2ray -config /etc/v2ray/config.json` 和新版 `v2ray run -c /usr/local/etc/v2ray/config.json`，以实际进程为准。
+- [Cloudflare 原生支持列表](https://developers.cloudflare.com/cloudflare-one/team-and-resources/devices/cloudflare-one-client/download/linux-package-repository/)未列出 Debian 11。[Debian 11 LTS 已结束](https://www.debian.org/releases/bullseye/)，建议安排系统升级。兼容模式不会将 Bookworm 源加入宿主机。
 
 ## 已安装的服务器
 
@@ -73,7 +82,7 @@ sudo env NO_COLOR=1 warp-xray
 
 面板和多文件配置请使用 `warp-xray export`。首次安装中断时，如有清理提示，请参考[维护说明](GUIDE.zh-CN.md#维护已安装的分流)。
 
-**V2Fly v5 + VMess** 同样可使用设置向导。请填写服务实际加载的传统单文件 JSON 路径（常见为 `/usr/local/etc/v2ray/config.json`），服务名填写 `v2ray.service` 或你的实际单元名。服务需使用 `v2ray run -c 配置文件` 启动。工具调用 `v2ray test` 校验配置，保留已有嗅探设置。域名分流要求连接携带域名，或由入站现有的嗅探设置识别域名。显式 `jsonv5` 格式及目录加载请使用手动配置。
+**V2Ray + VMess** 可使用设置向导。填写实际的传统单文件 JSON 路径和服务名，通常是 `v2ray.service`。工具根据启动方式选择新版或经典校验命令，保留已有嗅探设置。域名分流需要客户端传递域名，或入站已有嗅探可识别域名。显式 jsonv5 及多文件目录请使用手动配置。
 
 ## 管理菜单
 
@@ -138,7 +147,7 @@ sudo journalctl -u warp-xray-health.service -n 60 --no-pager
 
 重复设置会核验服务和分流结构。清单更新要求原始备份、候选配置、当前配置与托管规则一致。旧计划若与历史内置清单完全相同，会明确提示后再由用户确认。自定义清单、残缺规则和后续手改的配置不会自动覆盖。更新后仍可恢复首次原始配置。旧版回滚副本保存在新计划的 `previous.json`。
 
-完整卸载前请确认服务器没有其他程序依赖 WARP。即使是复用的官方客户端，完整卸载也会移除它。
+完整卸载前请确认没有其他程序依赖该出口。Debian 11 容器模式仅移除专属容器、容器内注册、本机转发、健康检查和管理工具，保留 Docker 和镜像缓存。外部代理模式保留原代理。以下软件包移除步骤仅适用于原生安装模式，原生模式会移除复用的官方客户端。
 
 ```bash
 sudo warp-xray uninstall
@@ -155,7 +164,7 @@ sudo warp-xray uninstall --plan /var/lib/warp-xray/plan-实际编号
 1. 检查原备份及候选配置哈希、当前 config、实际代理服务和原配置语法。
 2. 将卸载前 config、原计划、相关服务与源文件备份到 `/var/backups/warp-xray/时间编号/`。
 3. 恢复原始 config 并重启代理服务；原配置无法启动时换回分流配置，停止卸载，不删除 WARP。
-4. 清理能识别的旧透明代理规则（可离线进行，不要求 WARP 此时连通）。
+4. 原生模式清理能识别的旧透明代理规则（可离线进行，不要求 WARP 此时连通）。
 5. 停用并移除健康检查，断开并停用 WARP，用 APT purge 移除 `cloudflare-warp`。
 6. 删除固定的 WARP 源/密钥、本地 WARP 注册/配置/日志目录、工具命令、工具版本及活动状态目录。
 
