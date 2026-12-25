@@ -60,6 +60,7 @@ jobs:
   debian:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         version: ['11', '12', '13']
     container: debian:${{ matrix.version }}
@@ -67,6 +68,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install test runtime
         run: |
+          printf '%s\n' 'Acquire::Retries "3";' 'Acquire::http::Pipeline-Depth "0";' > /etc/apt/apt.conf.d/80ci-network
           if [ "${{ matrix.version }}" = 11 ]; then
             # Use the signed base suite only. Bullseye security/updates may have moved.
             echo 'deb http://deb.debian.org/debian bullseye main' > /etc/apt/sources.list
