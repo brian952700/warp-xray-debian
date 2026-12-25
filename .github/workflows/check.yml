@@ -50,16 +50,39 @@ jobs:
               subprocess.run([str(fixture / 'xray'), 'run', '-test', '-config', str(path)], check=True)
           PY
           sudo env GITHUB_ACTIONS=true python3 test_xray_systemd.py "$xray_fixture/xray"
+  bullseye-bridge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the official client and verify the private socket bridge
+        run: sudo env GITHUB_ACTIONS=true python3 test_bullseye.py bridge
   debian:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        version: ['12', '13']
+        version: ['11', '12', '13']
     container: debian:${{ matrix.version }}
     steps:
       - uses: actions/checkout@v4
       - name: Install test runtime
-        run: apt-get update && apt-get install -y python3 ca-certificates util-linux curl
+        run: |
+          if [ "${{ matrix.version }}" = 11 ]; then
+            # Use the signed base suite only. Bullseye security/updates may have moved.
+            echo 'deb http://deb.debian.org/debian bullseye main' > /etc/apt/sources.list
+            if ! apt-get -o APT::Update::Error-Mode=any update; then
+              echo 'deb http://archive.debian.org/debian bullseye main' > /etc/apt/sources.list
+              apt-get update
+            fi
+          else
+            apt-get update
+          fi
+          apt-get install -y python3 ca-certificates util-linux curl
+      - name: Validate VMess using the Debian 11 V2Ray package
+        if: matrix.version == '11'
+        run: |
+          apt-get install -y --no-install-recommends v2ray
+          python3 test_bullseye.py classic
       - name: Syntax and unit tests
         run: |
           bash -n install.sh
